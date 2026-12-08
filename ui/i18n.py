@@ -1,0 +1,434 @@
+"""视界工厂 (MediaFactory) 中/英双语实时国际化引擎（持久化保存 + 全弹窗自动热切换）。"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Dict, Optional
+
+from PySide6.QtCore import QEvent, QObject
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QComboBox,
+    QGroupBox,
+    QLabel,
+    QLineEdit,
+    QTableWidget,
+    QTextEdit,
+    QWidget,
+)
+
+_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+_CURRENT_LANG: str = "zh"
+_FILTER_INSTANCE: Optional["_I18nAutoEventFilter"] = None
+
+
+def get_language() -> str:
+    return _CURRENT_LANG
+
+
+def is_english() -> bool:
+    return _CURRENT_LANG == "en"
+
+
+def load_saved_language() -> str:
+    try:
+        if _CONFIG_PATH.is_file():
+            data = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+            lang = str(data.get("language", "zh")).lower()
+            if lang in ("zh", "en"):
+                return lang
+    except Exception:
+        pass
+    return "zh"
+
+
+def save_language(lang: str) -> None:
+    try:
+        data = {}
+        if _CONFIG_PATH.is_file():
+            data = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+        data["language"] = lang
+        _CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# 精准短语词典（按最长优先自动匹配，覆盖主界面与全部工作台）
+ZH_TO_EN: Dict[str, str] = {
+    # 品牌与主窗口
+    "视界工厂 MediaFactory": "MediaFactory",
+    "视界工厂": "MediaFactory",
+    "开始队列": "Start Queue",
+    "停止": "Stop",
+    "清除已完成": "Clear Done",
+    "清空列表": "Clear All",
+    "输出目录": "Output",
+    "硬件加速": "Hardware",
+    "浅色": "Light",
+    "深色": "Dark",
+    "智能视觉": "SMART VISION",
+    "图像处理": "IMAGE",
+    "视频处理": "VIDEO",
+    "智能任务链": "Task Pipeline",
+    "多步串联 · 运行前交互确认": "Multi-step · Interactive",
+    "四点透视拉平": "Perspective Rectify",
+    "黑板 / 白板 / 文档平面矫正": "Blackboard & doc flatten",
+    "镜头去畸变": "Lens Undistort",
+    "AI 标定 · 实测镜头库 · 移轴": "AI Calib · Lensfun · Upright",
+    "跟随剪切": "Follow Crop",
+    "目标锁定 · 云台防抖 · 出画重捕": "Track · Gimbal · Re-Acquire",
+    "画质增强": "AI Enhance",
+    "Real-ESRGAN GPU 超清重建": "Real-ESRGAN GPU Super-Res",
+    "去畸变与拍平融合": "Undistort + Rectify",
+    "两步合一 · 单次重映射输出": "Single-pass combined LUT",
+    "图片格式转换": "Image Convert",
+    "缩放与调色": "Resize & Color",
+    "分辨率缩放 · 旋转 · 锐化调色": "Resize · Rotate · Color",
+    "视频格式转换": "Video Convert",
+    "MP4 / MKV / MOV / WebM 硬编": "MP4 / MKV / MOV / WebM",
+    "剪辑与压缩": "Trim & Compress",
+    "片段裁切 · 倍速 · 码率控制": "Trim · Speed · Bitrate",
+    "视频转 GIF": "Video to GIF",
+    "自适应调色板高清动图": "Adaptive palette GIF",
+    "提取音频": "Extract Audio",
+    "拖入图片或视频开始处理": "Drop images or videos here to start",
+    "支持多文件批量队列、多步任务链编排，或从左侧选择专业工具": "Batch queue, multi-step pipelines, or pick a tool from the sidebar",
+    "四点拉平": "Perspective",
+    "输出路径": "Output Dir",
+    "更改": "Browse",
+    "检测硬件中...": "Detecting hardware...",
+    "文件": "File",
+    "功能": "Task",
+    "媒体信息": "Media Info",
+    "参数配置": "Settings",
+    "进度": "Progress",
+    "硬件引擎 / 速度": "Engine / Speed",
+    "状态": "Status",
+    "就绪": "Ready",
+    "等待中": "Pending",
+    "处理中": "Running",
+    "已完成": "Done",
+    "失败": "Failed",
+    "已取消": "Canceled",
+    # 通用弹窗操作
+    "选择文件...": "Open File...",
+    "选择图片/视频...": "Open Media...",
+    "选择视频/图片...": "Open Media...",
+    "添加文件": "Add Files",
+    "清空": "Clear",
+    "撤销": "Undo",
+    "复位缩放": "Reset Zoom",
+    "取消": "Cancel",
+    "关闭": "Close",
+    "确定": "OK",
+    "套用": "Apply",
+    "清除": "Clear",
+    "加入任务队列": "Add to Queue",
+    "立即执行": "Run Now",
+    "立即增强": "Enhance Now",
+    "输出设置": "Export",
+    "输出格式:": "Format:",
+    "输出质量:": "Quality:",
+    "画质/编码质量:": "Quality:",
+    "输出格式与质量": "Output & Quality",
+    "视频抽帧位置:": "Preview Frame:",
+    "未选择文件（拖入图片或视频开始）": "No file selected (drop an image or video)",
+    "未选择文件（可直接拖入视频或图片到下方黑框）": "No file selected (drop a video or image below)",
+    "未选择文件（可直接拖入图片或视频到下方黑框）": "No file selected (drop an image or video below)",
+    # 镜头去畸变
+    "自动标定": "Auto Calibrate",
+    "移轴扶正": "Auto Upright",
+    "画线标定 (3点)": "Line Calib (3 pts)",
+    "清空标定线": "Clear Lines",
+    "显示 AI 优选参考线": "Show Detected Curves",
+    "显示直线校验网格": "Show Alignment Grid",
+    "光学标定诊断": "OPTICAL CALIBRATION",
+    "等待加载文件...": "Waiting for media...",
+    "置信度:": "Confidence:",
+    "实测焦距 / 视角: --": "Focal / FOV: --",
+    "相机/镜头: --": "Camera / Lens: --",
+    "加载图片/视频后，GeoCalib AI 自动测算真实焦距、3D 倾角与畸变，并同步匹配 Lensfun 1100+ 实测镜头库。": "Load an image or video to calibrate focal length, tilt-shift angles, distortion, and match Lensfun profiles.",
+    "AI 诊断后自动联动扶正与广角防拉肥（推荐，一步到位）": "Auto-apply upright & volume fix after calibration",
+    "镜头曲线与实测库": "Lens Curve & Lensfun DB",
+    "实测镜头库:": "Search DB:",
+    "搜索镜头（GoPro / DJI / Sony / Canon）": "Search lens (GoPro / DJI / Sony / Canon)",
+    "匹配型号:": "Lens Profile:",
+    "当前模式：自由全阶多项式 (k1/k2/k3)": "Mode: Polynomial (k1 / k2 / k3)",
+    "快速预设:": "Preset:",
+    "自动推荐参数": "Auto Recommended",
+    "无矫正 (原图)": "None (Original)",
+    "手机 0.6x 超广角（轻度残余）": "Phone 0.6x Ultra-Wide (Mild)",
+    "手机 0.5x 超广角（明显桶形）": "Phone 0.5x Ultra-Wide (Barrel)",
+    "手机主摄轻微广角": "Phone Main Wide (Light)",
+    "运动相机 (GoPro / DJI Wide)": "Action Cam (GoPro / DJI Wide)",
+    "重度广角 / 鱼眼镜头": "Heavy Wide / Fisheye",
+    "长焦轻度枕形畸变": "Telephoto Pincushion",
+    "主畸变 k1:": "Radial k1:",
+    "边缘补偿 k2:": "Edge k2:",
+    "四角胡须 k3:": "Corner k3:",
+    "自动裁切边缘黑角（取消勾选可看完整弯曲边界）": "Auto-crop black borders (uncheck to view curved edges)",
+    "批量处理时，每个文件独立运行 AI 全维检测": "Run independent AI calibration per file in batch",
+    "移轴扶正与广角比例": "Tilt-Shift & Wide Proportion",
+    "等效焦距 FOV:": "Equiv. Focal:",
+    "俯仰梯形 Pitch:": "Pitch:",
+    "左右斜拍 Yaw:": "Yaw:",
+    "地平线 Roll:": "Roll:",
+    "边缘防拉肥模式:": "Volume Mode:",
+    "绝对保直线模式（推荐，横竖斜线保持笔直）": "Rectilinear (Keep all lines straight)",
+    "纯局部护脸（背景直线不弯，靠边人脸自然回正）": "Portrait Local Guard (Straight background)",
+    "全局广角体积压缩 Panini（压边缘拉宽，微弯横线）": "Global Panini Volume Fix (Curves horizontals)",
+    "防拉肥强度:": "Volume Fix:",
+    "自动扶正": "Auto Upright",
+    "重置角度与防拉肥": "Reset Angles",
+    "已裁剪画幅光心还原": "Cropped Frame Optical Center",
+    "该素材已被提前裁剪（例：原 1080×720 被裁成了 720×720）": "Input was pre-cropped (e.g. 1080x720 cropped to 720x720)",
+    "裁剪前原尺寸:": "Original Size:",
+    "原 16:9 横屏": "16:9",
+    "原 4:3": "4:3",
+    "原 9:16 竖屏": "9:16",
+    "当前还原原镜头中心: cx=0.50, cy=0.50, 等效倍率=1.00x": "Optical Center: cx=0.50, cy=0.50, scale=1.00x",
+    "🧠 自动推算该裁剪画幅的畸变与原光心": "Estimate Cropped Distortion & Center",
+    # 跟随剪切
+    "自动识别人物": "Auto Detect Subject",
+    "实时裁切构图预览": "Crop Composition Preview",
+    "在左侧画面拉框选中人物或物品，此处预览裁切效果": "Draw a box on the left to preview crop",
+    "预计输出分辨率: --": "Output Resolution: --",
+    "跟随剪切与云台平滑参数": "Tracking & Gimbal Settings",
+    "输出画幅比例:": "Aspect Ratio:",
+    "9:16 竖屏（抖音 / 小红书 / 短视频）": "9:16 Vertical (Reels / Shorts)",
+    "3:4 竖版人像": "3:4 Portrait",
+    "1:1 方形特写": "1:1 Square",
+    "4:3 经典画幅": "4:3 Classic",
+    "16:9 横屏跟拍特写": "16:9 Widescreen",
+    "自由比例（按所拉绿框形状跟随）": "Free (Match drawn box)",
+    "构图视野留白:": "Framing Scale:",
+    "垂直构图微调:": "Vertical Bias:",
+    "云台平滑阻尼:": "Gimbal Smooth:",
+    "电影柔和跟拍（死区防抖+亚像素极稳，推荐）": "Cinematic (Deadband + Sub-pixel)",
+    "标准云台（稳重丝滑，兼顾响应）": "Balanced Gimbal",
+    "三脚架死区锁稳（小幅晃动镜头纹丝不动）": "Tripod Lock (Static on micro-motion)",
+    "紧密跟随（适合快跑/球类高速运动）": "Tight (Fast motion)",
+    "出画/遮挡后停稳等待，重入镜头自动全画面重捕获": "Hold & auto re-acquire if subject leaves frame",
+    "开启缓慢动态跟焦（目标走远自动拉近）": "Enable subtle dynamic zoom",
+    "试算跟随轨迹（拖时间轴检验）": "Preview Track Trajectory",
+    "框选目标后可直接执行，或先试算轨迹校验全程锁定效果。": "Draw a box and run, or preview trajectory on the timeline.",
+    # 智能任务链
+    "源文件": "Source Files",
+    "常用模板": "Templates",
+    "追加处理步骤": "Add Steps",
+    "执行步骤（自上而下依次传递）": "Pipeline Steps (Top to Bottom)",
+    "执行监控与最终输出": "Execution & Output",
+    "标记为「运行前确认」的步骤会在上一步完成后自动暂停，并基于最新输出画面弹出交互画布供框选确认。": "Steps marked 'Confirm' pause after the previous step and open an interactive canvas on the latest frame.",
+    "广角视频跟拍竖屏（去畸变 → 跟随剪切 → 增强）": "Wide Video to Vertical (Undistort → Follow Crop → Enhance)",
+    "先裁剪跟拍 → 后偏心去畸变 → 增强": "Follow Crop → Cropped Undistort → Enhance",
+    "广角黑板精修（去畸变 → 四点拍平 → 超清）": "Blackboard Polish (Undistort → Perspective → Enhance)",
+    "老旧模糊视频翻新（2x 超分 → HEVC 压缩）": "Old Video Restore (2x Super-Res → HEVC)",
+    "照片精修打包（去畸变 → 超清 → 缩放转换）": "Photo Polish (Undistort → Enhance → Resize)",
+    "上移": "Up",
+    "下移": "Down",
+    "配置参数": "Configure",
+    "切换运行前确认": "Toggle Confirm",
+    "删除": "Remove",
+    "步骤": "Step",
+    "处理模块": "Module",
+    "执行方式": "Mode",
+    "参数摘要": "Summary",
+    "自动执行": "Auto",
+    "运行前确认": "Confirm",
+    "最终输出格式:": "Final Format:",
+    "打开成品位置": "Open Output",
+    "中止任务链": "Stop",
+    "■ 中止任务链": "Stop",
+    "启动任务链": "Start Pipeline",
+    "启动任务链后，此处实时显示每步耗时、硬件引擎与输出路径...": "Run the pipeline to view per-step timing, hardware engine, and output paths...",
+    "拖入视频或图片\n支持多文件依次执行": "Drop videos or images\nBatch execution supported",
+    "将图片或视频拖入此处，或点击上方「选择文件」": "Drop an image or video here, or click Open File above",
+    "将图片或视频拖入此处（滚轮可放大至 1000% 检视细节）": "Drop an image or video here (scroll to zoom up to 1000%)",
+    "将视频或图片拖入此处，拉框锁定要跟随剪切的目标": "Drop a video or image here, then draw a box to track",
+    "将文件或文件夹拖入此处添加": "Drop files or folders here",
+    "松开以添加到列表": "Release to add files",
+    "智能去畸变": "Lens Undistort",
+    "画质与超分增强": "AI Super-Res",
+    "视频剪辑与压缩": "Video Trim & Encode",
+    "图片缩放与调色": "Image Resize & Edit",
+    "全自动智能诊断并裁切黑角": "Auto calibrate & crop black edges",
+    "等待基于上一步画面框选人物/物品": "Wait to select subject on previous output",
+    "等待基于上一步画面选 4 个角点": "Wait to pick 4 corners on previous output",
+    # 画质增强与四点拉平
+    "画质与分辨率增强": "AI Quality & Super-Res",
+    "AI 超分神经网络配置": "AI Super-Resolution Engine",
+    "进阶可选：自定义本地 .onnx 超分模型": "Optional: Custom Local .onnx Model",
+    "四点透视拉平": "Perspective Rectify",
+    "自动识别四角": "Auto Detect Quad",
+    "实时拍平效果预览": "Rectified Preview",
+    "拍平与画质增强设置": "Rectify & Enhancement",
+    "矫正前 · 原图": "Before",
+    "矫正后 · 去畸变": "After",
+    "原图": "Before",
+    "增强后": "Enhanced",
+}
+
+
+def tr_text(text: str) -> str:
+    """将中文 UI 文本按当前语言设置翻译（中文模式下原样返回）。"""
+    if not text or _CURRENT_LANG != "en":
+        return text
+    if text in ZH_TO_EN:
+        return ZH_TO_EN[text]
+
+    # 动态模式匹配（如队列数、步骤号、+ 追加按钮）
+    m = re.fullmatch(r"队列\s*(\d+)\s*项", text)
+    if m:
+        return f"Queue: {m.group(1)}"
+    m = re.fullmatch(r"第\s*(\d+)\s*步", text)
+    if m:
+        return f"Step {m.group(1)}"
+    if text.startswith("▾  ") or text.startswith("▸  "):
+        prefix, body = text[:3], text[3:]
+        return prefix + tr_text(body)
+    if text.startswith("+ "):
+        body = text[2:]
+        suffix = ""
+        if body.endswith(" · 交互"):
+            body = body[:-5]
+            suffix = " · Interactive"
+        return "+ " + tr_text(body) + suffix
+    return text
+
+
+def _apply_widget_language(w: QWidget) -> None:
+    """递归将某个窗口及其所有子控件切换到当前语言，保留原始中文以支持随时切回。"""
+    is_en = _CURRENT_LANG == "en"
+
+    # 窗口标题
+    wt = w.windowTitle()
+    if wt:
+        orig_wt = w.property("_i18n_wt")
+        if orig_wt is None:
+            w.setProperty("_i18n_wt", wt)
+            orig_wt = wt
+        w.setWindowTitle(tr_text(str(orig_wt)) if is_en else str(orig_wt))
+
+    for child in [w, *w.findChildren(QWidget)]:
+        # 跳过纯数据展示输入框（如输出路径）
+        if isinstance(child, QLineEdit):
+            ph = child.placeholderText()
+            if ph:
+                orig_ph = child.property("_i18n_ph")
+                if orig_ph is None:
+                    child.setProperty("_i18n_ph", ph)
+                    orig_ph = ph
+                child.setPlaceholderText(tr_text(str(orig_ph)) if is_en else str(orig_ph))
+            continue
+
+        if isinstance(child, QTextEdit):
+            ph = child.placeholderText()
+            if ph:
+                orig_ph = child.property("_i18n_ph")
+                if orig_ph is None:
+                    child.setProperty("_i18n_ph", ph)
+                    orig_ph = ph
+                child.setPlaceholderText(tr_text(str(orig_ph)) if is_en else str(orig_ph))
+            continue
+
+        if isinstance(child, QGroupBox):
+            t = child.title()
+            if t:
+                orig = child.property("_i18n_txt")
+                if orig is None:
+                    child.setProperty("_i18n_txt", t)
+                    orig = t
+                txt = tr_text(str(orig)) if is_en else str(orig)
+                child.setTitle(txt.replace("&", "&&") if is_en else txt)
+            continue
+
+        if isinstance(child, (QLabel, QAbstractButton)):
+            # 忽略语言切换按钮本身（由主窗口单独维护）
+            if child.objectName() in ("LangBtn", "HwBadgeBtn"):
+                continue
+            t = child.text()
+            if t:
+                orig = child.property("_i18n_txt")
+                if orig is None:
+                    child.setProperty("_i18n_txt", t)
+                    orig = t
+                txt = tr_text(str(orig)) if is_en else str(orig)
+                if isinstance(child, QAbstractButton) and is_en:
+                    txt = txt.replace("&", "&&")
+                child.setText(txt)
+            continue
+
+        if isinstance(child, QComboBox):
+            orig_items = child.property("_i18n_items")
+            cur_items = [child.itemText(i) for i in range(child.count())]
+            if orig_items is None or len(orig_items) != len(cur_items):
+                child.setProperty("_i18n_items", cur_items)
+                orig_items = cur_items
+            for i, zh_txt in enumerate(orig_items):
+                child.setItemText(i, tr_text(str(zh_txt)) if is_en else str(zh_txt))
+            continue
+
+        if isinstance(child, QTableWidget):
+            cols = child.columnCount()
+            orig_hdrs = child.property("_i18n_hdrs")
+            if orig_hdrs is None or len(orig_hdrs) != cols:
+                orig_hdrs = [
+                    child.horizontalHeaderItem(c).text() if child.horizontalHeaderItem(c) else ""
+                    for c in range(cols)
+                ]
+                child.setProperty("_i18n_hdrs", orig_hdrs)
+            for c, zh_h in enumerate(orig_hdrs):
+                item = child.horizontalHeaderItem(c)
+                if item and zh_h:
+                    item.setText(tr_text(str(zh_h)) if is_en else str(zh_h))
+
+            for r in range(child.rowCount()):
+                for c in range(cols):
+                    it = child.item(r, c)
+                    if it is None:
+                        continue
+                    zh_cell = it.data(0x0100 + 77)
+                    if zh_cell is None:
+                        zh_cell = it.text()
+                        it.setData(0x0100 + 77, zh_cell)
+                    if zh_cell:
+                        it.setText(tr_text(str(zh_cell)) if is_en else str(zh_cell))
+
+
+class _I18nAutoEventFilter(QObject):
+    """全局事件过滤器：任意新打开的弹窗/子窗口在 Show 时自动适配当前语言。"""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(watched, QWidget) and watched.isWindow():
+            _apply_widget_language(watched)
+        return False
+
+
+def install_i18n_filter(app: QApplication) -> None:
+    global _FILTER_INSTANCE
+    if _FILTER_INSTANCE is None:
+        _FILTER_INSTANCE = _I18nAutoEventFilter(app)
+        app.installEventFilter(_FILTER_INSTANCE)
+
+
+def apply_language(app: QApplication, lang: str = "zh", persist: bool = True) -> str:
+    """全局一键切换中文 / English，实时更新所有窗口并持久化到 config.json。"""
+    global _CURRENT_LANG
+    target = "en" if lang == "en" else "zh"
+    _CURRENT_LANG = target
+    install_i18n_filter(app)
+    if persist:
+        save_language(target)
+
+    for w in app.topLevelWidgets():
+        _apply_widget_language(w)
+        if hasattr(w, "refresh_language_ui"):
+            try:
+                w.refresh_language_ui()
+            except Exception:
+                pass
+        w.update()
+    return target

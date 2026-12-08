@@ -1,0 +1,31 @@
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# 用户运行输出与个人偏好配置
+output/
+config.json
+*.log
+
+# 大体积预训练 AI 模型与二进制引擎（请运行 python setup_engines.py 一键下载）
+engines/geocalib/*.onnx
+engines/realesrgan/
+
+# 临时测试截图与媒体产物
+tests/_ui_shots*/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.gif
+
+# IDE / 系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
