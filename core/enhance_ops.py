@@ -256,12 +256,18 @@ class OnnxSuperResRunner:
         opts = ort.SessionOptions()
         # EXTENDED 兼顾高效算子融合与快速冷启动，避免大型 DAT-2 图在全量编译上卡顿十余秒
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+        if "DmlExecutionProvider" in preferred:
+            # 微软 DirectML 官方要求：关闭 mem_pattern 并采用顺序执行模式，避免动态分块尺寸下显存异常
+            opts.enable_mem_pattern = False
+            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
         try:
             self.session = ort.InferenceSession(model_path, sess_options=opts, providers=preferred or ["CPUExecutionProvider"])
         except Exception:
             # GPU Provider 创建失败时平滑回退 CPU，确保任何机器可用
-            self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+            cpu_opts = ort.SessionOptions()
+            cpu_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+            self.session = ort.InferenceSession(model_path, sess_options=cpu_opts, providers=["CPUExecutionProvider"])
 
         active_providers = self.session.get_providers()
         self.active_provider = active_providers[0] if active_providers else "CPUExecutionProvider"
