@@ -92,7 +92,7 @@ QT_QPA_PLATFORM=offscreen pytest -v tests/test_roadmap_mf01_to_mf27.py
 | **P2** | 边界健壮性与画质退化 | 2 | REG-08、REG-09 |
 | **合计** | | **9** | |
 
-**计数口径**：“停止后立即重试导致同一任务执行两次”与“非重入锁内调用外部回调”属于 MF-02 原有范围（队列批次状态机）的残余，只计入 [MF-02](#mf-open)，不在 REG 中重复计数；REG 只收录代码提交 `5114809` 相对 `b7c2a1f` 新引入的问题。全部待办复选框共 32 个（MF 23 + REG 9），已勾选 4 个。
+**计数口径**：“停止后立即重试导致同一任务执行两次”与“非重入锁内调用外部回调”属于 MF-02 原有范围（队列批次状态机）的残余，只计入 [MF-02](#mf-02)，不在 REG 中重复计数；REG 只收录代码提交 `5114809` 相对 `b7c2a1f` 新引入的问题。全部待办复选框共 32 个（MF 23 + REG 9），已勾选 4 个。
 
 <a id="mf-done"></a>
 
@@ -123,15 +123,17 @@ QT_QPA_PLATFORM=offscreen pytest -v tests/test_roadmap_mf01_to_mf27.py
 
 **P1 / P2 残余（17 项）**
 
+<a id="mf-02"></a>
+
 - [ ] **MF-02 · P1** — 批次已经隔离，但仍有两处残余：① 停止后立即重试时，旧 `Future` 已进入 `RUNNING` 但尚未拿到锁，`cancel()` 返回 `False` 却仍被重置为可重试状态，新批次再清空共享的取消事件，结果同一任务执行两次且终态显示“已完成”；② 在非重入锁内调用外部回调，回调再次进入 `TaskManager` 时会自锁。涉及 `core/task_manager.py`（`TaskManager.start_pending_tasks`、`stop_all`、`_run_single_task`、`_notify`）。
 - [ ] **MF-03 · P2** — 默认输出目录已改用用户目录，但写权限探针引入了 [REG-08](#reg-08)；非 Windows 平台的引擎路径与完整性校验仍然互相矛盾，见 [REG-07](#reg-07)。涉及 `ui/main_window.py`（`resolve_default_output_dir`）、`core/enhance_ops.py`（`REALESRGAN_EXE`）。
-- [ ] **MF-09 · P1** — 没有字幕流映射；长音轨会把容器时长拉长；VFR 检测只看前 40 帧，尾段存在盲区；视觉分支导出 WebM 时仍对音频做 copy，AAC 音轨实测导出失败。涉及 `core/video_ops.py`（`_process_video_visual_pipeline`）、`core/media_info.py`（`probe_media`）。
+- [ ] **MF-09 · P1** — 没有字幕流映射；长音轨会把容器时长拉长；VFR 检测只看前 40 帧，尾段存在盲区；视觉分支导出 WebM 时仍直接复制音频流（不转码），AAC 音轨实测导出失败。涉及 `core/video_ops.py`（`_process_video_visual_pipeline`）、`core/media_info.py`（`probe_media`）。
 - [ ] **MF-10 · P1** — `MediaInfo.has_audio` 仍是布尔值、默认 `False`，探测失败时仍靠 stderr 文本猜测，没有区分“有 / 无 / 未知”三态。涉及 `core/media_info.py`（`MediaInfo`、`probe_media`）。
 - [ ] **MF-11 · P1** — `imread_unicode` 的 uint16 快速路径跳过了 EXIF 方向转正；8 位灰度图被扩展为三通道；ICC 与 EXIF 元数据仍会丢失。涉及 `core/media_info.py`（`imread_unicode`、`imwrite_unicode`）。
 - [ ] **MF-13 · P1** — 5 个 Qt 对话框关闭时在 GUI 线程同步 `wait` 5～8 秒，超时后不检查返回值就释放线程引用，存在销毁仍在运行的 `QThread` 的风险。涉及 `ui/pipeline_dialog.py`、`ui/enhance_dialog.py`、`ui/track_crop_dialog.py`、`ui/workflow_dialog.py`、`ui/undistort_dialog.py`。
 - [ ] **MF-15 · P1** — 批量透视仍默认整批素材构图一致，没有区分不同视角的素材，也不要求逐个确认。涉及 `ui/perspective_dialog.py`（`PerspectiveDialog`）、`ui/workflow_dialog.py`（`CombinedWorkflowDialog`）。
 - [ ] **MF-16 · P2** — `validate_quad_points` 已补齐角点合法性校验，但归一化坐标与像素坐标的契约在批量换算路径上没有统一，且缺少归一化输入的回归测试。涉及 `core/perspective.py`（`PerspectiveParams`、`resolve_points_for_shape`）。
-- [ ] **MF-17 · P2** — 三种画布的拖放仍在主线程同步执行 `rglob`；两个透视入口仍在主线程同步调用 `probe_media`；大批量入队时每个文件启动一个 daemon 线程，没有有界线程池。涉及 `ui/drop_helpers.py`（`extract_dropped_media`）、`ui/perspective_dialog.py`（`PerspectiveDialog`）、`ui/workflow_dialog.py`（`CombinedWorkflowDialog`）、`core/task_manager.py`（`TaskManager.add_task`）。
+- [ ] **MF-17 · P2** — 三种画布的拖放仍在主线程同步执行 `rglob`；两个透视入口仍在主线程同步调用 `probe_media`；大批量入队时每个文件启动一个 守护线程，没有有界线程池。涉及 `ui/drop_helpers.py`（`extract_dropped_media`）、`ui/perspective_dialog.py`（`PerspectiveDialog`）、`ui/workflow_dialog.py`（`CombinedWorkflowDialog`）、`core/task_manager.py`（`TaskManager.add_task`）。
 - [ ] **MF-20 · P1** — 64 MP 输出的 LUT 约 977 MiB，48 MP ONNX 拼接累加数组约 732 MiB，NCNN 每批至少 4 帧，叠加并发池后仍没有纳入真实的总字节预算。涉及 `core/perspective.py`（`build_perspective_maps`）、`core/enhance_ops.py`（`compute_adaptive_enhance_batch_size`、`OnnxSuperResRunner`）。
 - [ ] **MF-21 · P1** — 预览与导出已共用引擎入口，但模型缓存 `get_cached_onnx_runner` 以小写路径作为键：大小写敏感卷上不同文件会撞键，模型文件被替换后仍沿用旧 Session。涉及 `core/enhance_ops.py`（`get_cached_onnx_runner`）。
 - [ ] **MF-22 · P1** — `OnnxSuperResRunner` 已识别 FP16 与 NHWC，但多输入模型与固定尺寸模型的倍率校验仍缺少入队前的拒绝与说明，也没有覆盖这些形态的回归测试。涉及 `core/enhance_ops.py`（`OnnxSuperResRunner`）、`ui/enhance_dialog.py`。
