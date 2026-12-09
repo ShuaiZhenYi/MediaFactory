@@ -87,7 +87,7 @@ python main.py            # Windows 也可双击 start.bat
 
 ### 阶段 1：P0 止血
 
-**目标**：先消除“成品被静默覆盖”和“视频超分永久卡死”两个 P0。PR-1 与 PR-2 修改的文件互不重叠，可以并行开发，优先合入。
+**目标**：先消除“成品被静默覆盖”和“视频超分永久卡死”两个 P0。PR-1 与 PR-2 可以并行推进、优先合入，但两者都会改动 `core/video_ops.py`（MF-01 / MF-05）和 `core/enhance_ops.py`（MF-03 / MF-04 ~ MF-06），需要协调这两个文件的改动，并在合入前联合测试失败与取消路径。
 
 #### PR-1：成品所有权与队列批次状态机
 
@@ -115,7 +115,7 @@ python main.py            # Windows 也可双击 start.bat
 
 ### 阶段 2：P1 成品正确性与 UI / 性能稳定性
 
-**目标**：修复导出结果错误、对话框线程生命周期和高分辨率资源问题。PR-3、PR-4、PR-5 三个 PR 可以并行开发；PR-3 中的逐帧时间戳改造依赖 PR-2 抽出的共用 FFmpeg 封装，建议在 PR-2 合入后再接入。
+**目标**：修复导出结果错误、对话框线程生命周期和高分辨率资源问题。PR-3、PR-4、PR-5 三个 PR 可以并行推进，但改动文件有重叠，需要协调：PR-3 与 PR-5 都会改 `core/tracker_crop.py`、`core/enhance_ops.py`；PR-4 与 PR-5 都会改 `core/perspective.py`、`core/undistort.py`、`ui/perspective_dialog.py`、`ui/track_crop_dialog.py`；PR-4 与 PR-3 都会改 `core/media_info.py`。PR-3 中的逐帧时间戳改造依赖 PR-2 抽出的共用 FFmpeg 封装，建议在 PR-2 合入后再接入。
 
 #### PR-3：媒体时序、音轨、容器与图像保真
 
@@ -176,7 +176,7 @@ python main.py            # Windows 也可双击 start.bat
 
 ### 阶段 3：P2 工程化、测试基建与边界补齐
 
-**目标**：让安装过程可复现、可校验，测试能自动发现并接入 CI，同时补齐标定初始化与任务链模板的边界问题。PR-6 可以在任意时间穿插推进，内部各项也可以拆成更小的 PR。
+**目标**：让安装过程可复现、可校验，测试能自动发现并接入 CI，同时补齐标定初始化与任务链模板的边界问题。PR-6 可以在任意时间穿插推进，内部各项也可以拆成更小的 PR；其中 `core/enhance_ops.py`、`core/undistort.py`、`core/pipeline.py`、`ui/pipeline_dialog.py`、`setup_engines.py` 也被前两个阶段的 PR 改动，需要与对应 PR 协调合入顺序。
 
 #### PR-6：引擎校验、初始化线程安全、测试分层与文档对齐
 
