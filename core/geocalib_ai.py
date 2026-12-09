@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -49,7 +50,15 @@ class GeoCalibResult:
     summary: str = ""
 
 
+from .integrity import verify_geocalib_integrity
+
 _GEOCALIB_SESSION = None
+_SESSION_LOCK = threading.Lock()
+_LAST_LOAD_ERROR: str = ""
+
+
+def get_geocalib_last_error() -> str:
+    return _LAST_LOAD_ERROR
 
 
 def geocalib_model_path() -> Path:
@@ -57,24 +66,41 @@ def geocalib_model_path() -> Path:
 
 
 def is_geocalib_available() -> bool:
-    return ort is not None and geocalib_model_path().exists()
+    if ort is None:
+        return False
+    p = geocalib_model_path()
+    return p.is_file() and verify_geocalib_integrity(p, raise_on_error=False)
 
 
 def _get_session():
-    global _GEOCALIB_SESSION
+    global _GEOCALIB_SESSION, _LAST_LOAD_ERROR
     if _GEOCALIB_SESSION is not None:
         return _GEOCALIB_SESSION
-    if not is_geocalib_available():
-        return None
-    opts = ort.SessionOptions()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opts.intra_op_num_threads = max(2, min(8, (cv2.getNumberOfCPUs() or 4) // 2))
-    _GEOCALIB_SESSION = ort.InferenceSession(
-        str(geocalib_model_path()),
-        sess_options=opts,
-        providers=["CPUExecutionProvider"],
-    )
-    return _GEOCALIB_SESSION
+    with _SESSION_LOCK:
+        if _GEOCALIB_SESSION is not None:
+            return _GEOCALIB_SESSION
+        if ort is None:
+            _LAST_LOAD_ERROR = "未安装 onnxruntime"
+            return None
+        p = geocalib_model_path()
+        if not p.is_file():
+            _LAST_LOAD_ERROR = f"缺少 GeoCalib 模型文件: {p}"
+            return None
+        try:
+            verify_geocalib_integrity(p, raise_on_error=True)
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts.intra_op_num_threads = max(2, min(8, (cv2.getNumberOfCPUs() or 4) // 2))
+            _GEOCALIB_SESSION = ort.InferenceSession(
+                str(p),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            _LAST_LOAD_ERROR = ""
+            return _GEOCALIB_SESSION
+        except Exception as exc:
+            _LAST_LOAD_ERROR = str(exc)
+            raise
 
 
 def _gravity_up_from_pitch_roll(pitch_rad: float, roll_rad: float) -> np.ndarray:
@@ -305,20 +331,32 @@ def estimate_camera_geocalib(
         return GeoCalibResult(available=False)
 
     h, w = img_bgr.shape[:2]
-    # GeoCalib 推荐预处理：短边 320px，宽高对齐 32 的倍数
-    scale = 320.0 / float(max(1, min(h, w)))
-    nw = max(64, min(640, int(round(w * scale / 32.0)) * 32))
-    nh = max(64, min(640, int(round(h * scale / 32.0)) * 32))
+    # 严格等比缩放（短边优先 320px，同时保证长边 <= 640px），杜绝超宽/超高画面宽高比压扁失真！
+    scale = min(320.0 / float(max(1, min(h, w))), 640.0 / float(max(1, max(h, w))))
+    sw = max(32, min(640, int(round(w * scale))))
+    sh = max(32, min(640, int(round(h * scale))))
+    # 将等比缩放图对称反射填充至 32 的倍数（且 >= 64），推理后再精确裁回 (sh, sw) 有效区域
+    nw = max(64, min(640, int(math.ceil(sw / 32.0)) * 32))
+    nh = max(64, min(640, int(math.ceil(sh / 32.0)) * 32))
+    pad_l = (nw - sw) // 2
+    pad_r = nw - sw - pad_l
+    pad_t = (nh - sh) // 2
+    pad_b = nh - sh - pad_t
 
-    small = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
-    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+    small = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    if pad_l or pad_r or pad_t or pad_b:
+        small_padded = cv2.copyMakeBorder(small, pad_t, pad_b, pad_l, pad_r, borderType=cv2.BORDER_REFLECT_101)
+    else:
+        small_padded = small
+
+    rgb = cv2.cvtColor(small_padded, cv2.COLOR_BGR2RGB)
     inp = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
 
     up_f, up_c, lat_f, lat_c = sess.run(None, {"image": inp})
-    up_field = up_f[0]        # (2, nh, nw)
-    up_conf = up_c[0]         # (nh, nw)
-    lat_field = lat_f[0, 0]   # (nh, nw)
-    lat_conf = lat_c[0]       # (nh, nw)
+    up_field = up_f[0, :, pad_t : pad_t + sh, pad_l : pad_l + sw]        # (2, sh, sw)
+    up_conf = up_c[0, pad_t : pad_t + sh, pad_l : pad_l + sw]            # (sh, sw)
+    lat_field = lat_f[0, 0, pad_t : pad_t + sh, pad_l : pad_l + sw]      # (sh, sw)
+    lat_conf = lat_c[0, pad_t : pad_t + sh, pad_l : pad_l + sw]          # (sh, sw)
 
     f_norm, pitch_rad, roll_rad, k1_est, fit_score = _solve_geocalib_lm(
         up_field, up_conf, lat_field, lat_conf,

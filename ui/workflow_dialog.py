@@ -28,23 +28,32 @@ from PySide6.QtWidgets import (
 )
 
 from core.image_ops import ImageProcessOptions
-from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media, extract_video_frame, imread_unicode
-from core.perspective import PerspectiveParams, detect_quad_auto, order_quad_points, warp_perspective_image
-from core.undistort import DistortionDiagnosis, UndistortParams, auto_estimate_distortion, undistort_image
+from core.lensfun_db import LensfunProfile
+from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media, extract_video_frame, imread_unicode, probe_media
+from core.perspective import PerspectiveParams, detect_quad_auto, order_quad_points, resolve_points_for_shape, warp_perspective_image
+from core.undistort import DistortionDiagnosis, UndistortParams, auto_estimate_distortion, diagnosis_to_params, undistort_image
 from core.video_ops import VideoProcessOptions
 from .interactive_canvas import CompareCanvas, QuadSelectCanvas, bgr_to_qpixmap
 
 
 class _DiagThread(QThread):
-    done = Signal(object)
+    done = Signal(int, object)
+    failed = Signal(int, str)
 
-    def __init__(self, img: np.ndarray, path: Optional[str]) -> None:
+    def __init__(self, seq: int, img: np.ndarray, path: Optional[str]) -> None:
         super().__init__()
-        self._img = img
+        self._seq = seq
+        self._img = img.copy()
         self._path = path
 
     def run(self) -> None:
-        self.done.emit(auto_estimate_distortion(self._img, self._path))
+        try:
+            diag = auto_estimate_distortion(self._img, self._path)
+            if not self.isInterruptionRequested():
+                self.done.emit(self._seq, diag)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(self._seq, str(exc))
 
 
 class CombinedWorkflowDialog(QDialog):
@@ -52,7 +61,7 @@ class CombinedWorkflowDialog(QDialog):
 
     def __init__(self, initial_files: Optional[List[str]] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("✨ 组合链路：智能去畸变 + 四点黑板拍平（单次重映射无损画质）")
+        self.setWindowTitle("✨ 组合链路：智能去畸变 + 四点黑板拍平（单次融合重映射）")
         self.resize(1180, 760)
 
         self._files: List[str] = []
@@ -61,6 +70,11 @@ class CombinedWorkflowDialog(QDialog):
         self._undist_bgr: Optional[np.ndarray] = None
         self._step = 0
         self._worker: Optional[_DiagThread] = None
+        self._retired_workers: List[QThread] = []
+        self._diag_seq: int = 0
+        self._last_diag: Optional[DistortionDiagnosis] = None
+        self._active_lensfun: Optional[LensfunProfile] = None
+        self._updating_controls: bool = False
 
         self.result_tasks: List[Tuple[str, str, str, object, str]] = []
         self.run_immediately = False
@@ -78,6 +92,52 @@ class CombinedWorkflowDialog(QDialog):
         self._build_ui()
         if initial_files:
             self._load_files(initial_files)
+
+    def _retire_worker(self, worker: Optional[_DiagThread]) -> None:
+        if worker is None:
+            return
+        try:
+            worker.disconnect()
+        except Exception:
+            pass
+        if worker.isRunning():
+            worker.requestInterruption()
+            if worker not in self._retired_workers:
+                self._retired_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._cleanup_retired(w))
+        else:
+            worker.deleteLater()
+
+    def _cleanup_retired(self, worker: QThread) -> None:
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+        worker.deleteLater()
+
+    def _shutdown_workers(self) -> None:
+        self._diag_seq += 1
+        workers: List[QThread] = []
+        for w in (self._worker, *self._retired_workers):
+            if w is not None and w not in workers:
+                workers.append(w)
+        self._worker = None
+        for w in workers:
+            try:
+                w.disconnect()
+            except Exception:
+                pass
+            if w.isRunning():
+                w.requestInterruption()
+                w.quit()
+                w.wait(5000)
+        self._retired_workers.clear()
+
+    def done(self, result: int) -> None:
+        self._shutdown_workers()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_workers()
+        super().closeEvent(event)
 
     def _build_ui(self) -> None:
         main = QVBoxLayout(self)
@@ -155,14 +215,14 @@ class CombinedWorkflowDialog(QDialog):
         self.k1_spin.setRange(-0.70, 0.40)
         self.k1_spin.setSingleStep(0.01)
         self.k1_spin.setDecimals(3)
-        self.k1_spin.valueChanged.connect(lambda _: self._debounce_u.start())
+        self.k1_spin.valueChanged.connect(self._on_manual_k_changed)
         form.addRow("主畸变 k1:", self.k1_spin)
 
         self.k2_spin = QDoubleSpinBox()
         self.k2_spin.setRange(-0.20, 0.35)
         self.k2_spin.setSingleStep(0.01)
         self.k2_spin.setDecimals(3)
-        self.k2_spin.valueChanged.connect(lambda _: self._debounce_u.start())
+        self.k2_spin.valueChanged.connect(self._on_manual_k_changed)
         form.addRow("边缘补偿 k2:", self.k2_spin)
 
         self.chk_crop = QCheckBox("自动裁切边缘黑角")
@@ -271,25 +331,64 @@ class CombinedWorkflowDialog(QDialog):
             QMessageBox.critical(self, "读取失败", str(exc))
             return
 
+        self._diag_seq += 1
+        seq = self._diag_seq
+        self._retire_worker(self._worker)
+        self._last_diag = None
+        self._active_lensfun = None
+
         self.compare_canvas.set_images(self._raw_bgr, self._raw_bgr)
         self.diag_lbl.setText("⏳ 正在智能诊断镜头畸变...")
-        self._worker = _DiagThread(self._raw_bgr, first if mtype == "image" else None)
-        self._worker.done.connect(self._on_diag)
+        self._worker = _DiagThread(seq, self._raw_bgr, first if mtype == "image" else None)
+        self._worker.done.connect(self._on_diag_seq)
+        self._worker.failed.connect(self._on_diag_failed)
         self._worker.start()
 
+    def _on_manual_k_changed(self, _val: float) -> None:
+        if self._updating_controls:
+            return
+        # 用户手动调整多项式参数时退出 Lensfun 锁定模式
+        self._active_lensfun = None
+        self._debounce_u.start()
+
+    def _on_diag_failed(self, seq: int, err: str) -> None:
+        if seq != self._diag_seq:
+            return
+        self.diag_lbl.setText(f"诊断异常：{err}")
+
+    def _on_diag_seq(self, seq: int, diag: DistortionDiagnosis) -> None:
+        if seq != self._diag_seq:
+            return
+        self._on_diag(diag)
+
     def _on_diag(self, diag: DistortionDiagnosis) -> None:
+        self._last_diag = diag
+        self._active_lensfun = diag.lensfun_profile
         self.diag_lbl.setText(f"诊断结果：{diag.distortion_type}（置信度 {int(diag.confidence * 100)}%）\n{diag.reason}")
         self._raw_curves = diag.detected_curves
+        self._updating_controls = True
         self.k1_spin.setValue(diag.recommended_k1)
         self.k2_spin.setValue(diag.recommended_k2)
+        self._updating_controls = False
         self._update_step1_preview()
 
     def _current_u_params(self) -> UndistortParams:
+        # 命中 Lensfun 或完整诊断时通过 diagnosis_to_params 保留完整实测曲线与机身裁切系数，不再静默丢弃
+        if self._active_lensfun is not None and self._last_diag is not None:
+            return diagnosis_to_params(
+                self._last_diag,
+                auto_crop=self.chk_crop.isChecked(),
+                ensure_even_size=(self._media_type == "video"),
+                include_upright=False,
+                include_volume=False,
+            )
+        f_scale = self._last_diag.recommended_focal_scale if self._last_diag is not None else 1.0
         return UndistortParams(
             k1=float(self.k1_spin.value()),
             k2=float(self.k2_spin.value()),
             auto_crop=self.chk_crop.isChecked(),
             ensure_even_size=(self._media_type == "video"),
+            focal_scale=f_scale,
         )
 
     def _update_step1_preview(self) -> None:
@@ -338,11 +437,16 @@ class CombinedWorkflowDialog(QDialog):
 
     def _current_p_params(self) -> PerspectiveParams:
         ordered = order_quad_points(self.quad_canvas.get_points())
+        ref_sz: Optional[Tuple[int, int]] = None
+        if self._undist_bgr is not None:
+            uh, uw = self._undist_bgr.shape[:2]
+            ref_sz = (int(uw), int(uh))
         return PerspectiveParams(
             points=tuple((float(p[0]), float(p[1])) for p in ordered),  # type: ignore[arg-type]
             aspect_mode=str(self.aspect_combo.currentData()),
             enhance_mode=str(self.enhance_combo.currentData()),
             ensure_even_size=(self._media_type == "video"),
+            reference_size=ref_sz,
         )
 
     def _update_step2_preview(self) -> None:
@@ -372,9 +476,23 @@ class CombinedWorkflowDialog(QDialog):
         u_p = self._current_u_params()
         p_p = self._current_p_params()
         fmt = str(self.fmt_combo.currentData())
+        ref_h, ref_w = self._undist_bgr.shape[:2]
+        u_desc = f"Lensfun:{u_p.lensfun_name}" if u_p.has_lensfun() else f"k1={u_p.k1:+.2f}"
 
         self.result_tasks = []
         for fpath in self._files:
+            # 批量中不同分辨率素材按自身实际分辨率安全缩放四点，防止取错区域或越界
+            f_info = probe_media(fpath)
+            tw = f_info.width if f_info.width > 0 else ref_w
+            th = f_info.height if f_info.height > 0 else ref_h
+            mapped = resolve_points_for_shape(p_p, (th, tw))
+            file_p = PerspectiveParams(
+                points=tuple((float(pt[0]), float(pt[1])) for pt in mapped),  # type: ignore[arg-type]
+                aspect_mode=p_p.aspect_mode,
+                enhance_mode=p_p.enhance_mode,
+                ensure_even_size=p_p.ensure_even_size,
+                reference_size=(tw, th),
+            )
             if self._media_type == "image":
                 opt = ImageProcessOptions(
                     output_format=fmt,
@@ -382,7 +500,7 @@ class CombinedWorkflowDialog(QDialog):
                     enable_undistort=True,
                     undistort=u_p,
                     enable_perspective=True,
-                    perspective=p_p,
+                    perspective=file_p,
                 )
                 label = "✨ 图片去畸变+拍平"
             else:
@@ -394,10 +512,10 @@ class CombinedWorkflowDialog(QDialog):
                     enable_undistort=True,
                     undistort=u_p,
                     enable_perspective=True,
-                    perspective=p_p,
+                    perspective=file_p,
                 )
                 label = "✨ 视频去畸变+拍平"
-            summary = f"{fmt.upper()} · k1={u_p.k1:+.2f} + 四点拍平（单次融合映射）"
+            summary = f"{fmt.upper()} · {u_desc} + 四点拍平（单次融合映射）"
             self.result_tasks.append((fpath, label, summary, opt, "_去畸变拍平"))
 
         self.run_immediately = run_now

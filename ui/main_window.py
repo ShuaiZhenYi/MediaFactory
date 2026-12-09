@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import QSize, QStandardPaths, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -36,7 +38,7 @@ from core.hardware import detect_hardware
 from core.media_info import classify_media
 from core.task_manager import MediaTask, TaskManager
 from .convert_dialog import BatchImageDialog, BatchVideoDialog, HardwareSettingsDialog
-from .drop_helpers import extract_dropped_media
+from .drop_helpers import AsyncMediaScanWorker, extract_dropped_media, has_droppable_urls
 from .enhance_dialog import EnhanceDialog
 from .i18n import apply_language, is_english, tr_text
 from .icons import make_icon, make_pixmap
@@ -46,6 +48,36 @@ from .styles import apply_theme, is_dark_theme
 from .track_crop_dialog import TrackCropDialog
 from .undistort_dialog import UndistortDialog
 from .workflow_dialog import CombinedWorkflowDialog
+
+
+def resolve_default_output_dir() -> Path:
+    """按用户可写目录优先解析默认输出目录，避免在只读安装目录下启动即崩溃。"""
+    candidates: List[Path] = []
+    doc_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    if doc_dir:
+        candidates.append(Path(doc_dir) / "MediaFactory_Output")
+    candidates.append(Path.home() / "MediaFactory_Output")
+    candidates.append(Path(tempfile.gettempdir()) / "MediaFactory_Output")
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".mf_write_probe"
+            probe.write_bytes(b"")
+            probe.unlink(missing_ok=True)
+            return cand
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+def open_path_in_os(target_path: str, reveal_in_folder: bool = False) -> bool:
+    """跨平台打开文件或目录（Windows 支持资源管理器选中文件，非 Windows 走 Qt QDesktopServices）。"""
+    p = Path(target_path).resolve()
+    if reveal_in_folder and sys.platform.startswith("win") and p.is_file():
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(str(p))])
+        return True
+    dest = p.parent if (reveal_in_folder and p.is_file()) else p
+    return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest))))
 
 
 class AccordionSection(QWidget):
@@ -137,10 +169,10 @@ class MainWindow(QMainWindow):
         self.taskUpdatedSignal.connect(self._on_task_updated_ui)
         self.queueFinishedSignal.connect(self._on_queue_finished_ui)
 
-        default_out = Path(__file__).resolve().parent.parent / "output"
-        default_out.mkdir(parents=True, exist_ok=True)
+        default_out = resolve_default_output_dir()
         self._output_dir = str(default_out)
         self._row_map: Dict[str, int] = {}
+        self._drop_workers: List[AsyncMediaScanWorker] = []
 
         self._sections: List[AccordionSection] = []
         self._toolbar_icon_btns: List[Tuple[QToolButton, str]] = []
@@ -450,11 +482,42 @@ class MainWindow(QMainWindow):
     # ---------- 拖拽快速添加文件 ----------
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        valid = extract_dropped_media(event.mimeData().urls())
+        local_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if not local_paths:
+            return
+        global_pos = self.mapToGlobal(event.position().toPoint())
+        has_dir = any(Path(p).is_dir() for p in local_paths)
+        if not has_dir and len(local_paths) <= 64:
+            valid = extract_dropped_media(local_paths)
+            if valid:
+                self._show_drop_action_menu(valid, global_pos)
+            return
+
+        # 含目录或大批量文件时后台扫描，避免阻塞 GUI 主线程
+        worker = AsyncMediaScanWorker(local_paths)
+        self._drop_workers.append(worker)
+        worker.filesReady.connect(lambda files, pos=global_pos: self._show_drop_action_menu(files, pos))
+        worker.finished.connect(lambda w=worker: self._cleanup_drop_worker(w))
+        worker.start()
+
+    def _cleanup_drop_worker(self, worker: AsyncMediaScanWorker) -> None:
+        if worker in self._drop_workers:
+            self._drop_workers.remove(worker)
+        worker.deleteLater()
+
+    def closeEvent(self, event) -> None:
+        for w in list(self._drop_workers):
+            w.cancel_event.set()
+            if w.isRunning():
+                w.wait(2000)
+        self._drop_workers.clear()
+        super().closeEvent(event)
+
+    def _show_drop_action_menu(self, valid: List[str], global_pos) -> None:
         if not valid:
             return
         mtype = classify_media(valid[0])
@@ -470,7 +533,7 @@ class MainWindow(QMainWindow):
         if mtype == "image":
             a4 = menu.addAction(make_icon("image"), "图片格式转换")
             a5 = menu.addAction(make_icon("sliders"), "图片缩放与调色")
-            chosen = menu.exec(self.mapToGlobal(event.position().toPoint()))
+            chosen = menu.exec(global_pos)
             if chosen == a_pipe:
                 self._open_pipeline(valid)
             elif chosen == a1:
@@ -492,7 +555,7 @@ class MainWindow(QMainWindow):
             a5 = menu.addAction(make_icon("scissors"), "视频剪辑与压缩")
             a6 = menu.addAction(make_icon("gif"), "视频转高清 GIF")
             a7 = menu.addAction(make_icon("music"), "提取音频")
-            chosen = menu.exec(self.mapToGlobal(event.position().toPoint()))
+            chosen = menu.exec(global_pos)
             if chosen == a_pipe:
                 self._open_pipeline(valid)
             elif chosen == a1:
@@ -519,6 +582,7 @@ class MainWindow(QMainWindow):
     def _enqueue_dialog_results(self, items, run_now: bool) -> None:
         if not items:
             return
+        use_lazy = len(items) > 8
         for fpath, label, summary, opt, suffix in items:
             self.task_manager.add_task(
                 input_path=fpath,
@@ -527,6 +591,7 @@ class MainWindow(QMainWindow):
                 config_summary=summary,
                 options=opt,
                 file_suffix=suffix,
+                lazy_probe=use_lazy,
             )
         self._rebuild_or_sync_table()
         if run_now:
@@ -696,8 +761,11 @@ class MainWindow(QMainWindow):
             self.out_edit.setText(folder)
 
     def _open_output_dir(self) -> None:
-        Path(self._output_dir).mkdir(parents=True, exist_ok=True)
-        os.startfile(self._output_dir)
+        try:
+            Path(self._output_dir).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        open_path_in_os(self._output_dir)
 
     def _get_selected_task(self) -> Optional[MediaTask]:
         row = self.task_table.currentRow()
@@ -711,7 +779,7 @@ class MainWindow(QMainWindow):
         if 0 <= row < len(tasks):
             t = tasks[row]
             if t.status == "已完成" and Path(t.output_path).exists():
-                os.startfile(t.output_path)
+                open_path_in_os(t.output_path)
 
     def _show_table_menu(self, pos) -> None:
         task = self._get_selected_task()
@@ -731,9 +799,9 @@ class MainWindow(QMainWindow):
 
         chosen = menu.exec(self.task_table.viewport().mapToGlobal(pos))
         if chosen == act_open:
-            os.startfile(task.output_path)
+            open_path_in_os(task.output_path)
         elif chosen == act_loc:
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(task.output_path)])
+            open_path_in_os(task.output_path, reveal_in_folder=True)
         elif chosen == act_err:
             QMessageBox.critical(self, "任务错误信息", task.error_message)
         elif chosen == act_rm:

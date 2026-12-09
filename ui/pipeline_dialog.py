@@ -13,8 +13,8 @@ import threading
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -87,19 +87,26 @@ class _PipelineWorker(QThread):
         self._confirm_event.set()
 
     def _confirm_bridge(self, step_idx: int, step: PipelineStep, cur_input: str) -> Optional[object]:
+        if self.cancel_event.is_set():
+            return None
         self._confirm_event.clear()
         self._confirmed_option = None
         self.requestConfirm.emit(step_idx, step, cur_input)
-        self._confirm_event.wait()
+        # 带超时轮询等待，确保即使确认信号丢失也能立即响应取消或关闭事件
+        while not self._confirm_event.wait(timeout=0.1):
+            if self.cancel_event.is_set():
+                return None
+        if self.cancel_event.is_set():
+            return None
         return self._confirmed_option
 
     def run(self) -> None:
         outputs: List[str] = []
+        reserved_outputs: set[str] = set()
         try:
             for f_idx, fpath in enumerate(self._files):
                 if self.cancel_event.is_set():
                     raise InterruptedError("任务链已中止")
-                # 对多文件批处理时，每次新文件恢复初始交互确认状态
                 import copy
 
                 run_steps = copy.deepcopy(self._steps)
@@ -113,6 +120,7 @@ class _PipelineWorker(QThread):
                     progress_cb=lambda i, t, p, m: self.stepProgress.emit(i, t, p, f"[{f_idx + 1}/{len(self._files)}] {m}"),
                     status_cb=lambda i, st, dt: self.stepStatus.emit(i, st, dt),
                     cancel_event=self.cancel_event,
+                    reserved_outputs=reserved_outputs,
                 )
                 outputs.append(out_path)
                 self.fileDone.emit(fpath, out_path)
@@ -143,6 +151,7 @@ class PipelineDialog(QDialog):
         self._media_type = "video"
         self._steps: List[PipelineStep] = []
         self._worker: Optional[_PipelineWorker] = None
+        self._closing: bool = False
         self._last_outputs: List[str] = []
 
         self._build_ui()
@@ -376,7 +385,14 @@ class PipelineDialog(QDialog):
             adapted.append(s)
         if adapted:
             self._steps = adapted
-            self._refresh_table()
+        else:
+            # 所有旧步骤均不兼容新媒体类型时，明确替换为兼容默认步骤并记录日志，绝不静默保留不兼容步骤
+            fallback_kind = "image_edit" if self._media_type == "image" else "video_trim"
+            self._steps = [make_default_step(fallback_kind, self._media_type)]
+            self._append_log(
+                f"ℹ️ 原步骤列表均不兼容{'图片' if self._media_type == 'image' else '视频'}，已自动切换为「{self._steps[0].title}」。"
+            )
+        self._refresh_table()
 
     def _clear_files(self) -> None:
         self._files.clear()
@@ -510,6 +526,8 @@ class PipelineDialog(QDialog):
     # ---------- 执行与运行时交互检查点 ----------
 
     def _start_chain(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         if not self._files:
             QMessageBox.warning(self, "未添加文件", "请先在左侧拖入或添加需要处理的图片/视频。")
             return
@@ -548,19 +566,27 @@ class PipelineDialog(QDialog):
             self._append_log("⏹ 正在中止任务链并清理临时文件...")
 
     def _on_runtime_confirm(self, step_idx: int, step: PipelineStep, cur_input_path: str) -> None:
-        """主线程响应运行时检查点：基于上一步刚刚产出的真实文件弹出交互工作台！"""
-        self._append_log(f"⏸ 第 {step_idx + 1} 步（{step.title}）已到达检查点，正基于上一步真实画面打开确认窗口...")
-        prev_was_crop = step_idx > 0 and any(s.kind in ("track_crop", "perspective") for s in self._steps[:step_idx])
-        opt = self._open_step_dialog(
-            step,
-            sample_file=cur_input_path,
-            title_prefix=f"⏸ 任务链第 {step_idx + 1} 步实时确认（基于上一步产出）",
-            prev_was_crop=prev_was_crop,
-        )
-        if opt is not None:
-            self._append_log(f"✅ 已确认第 {step_idx + 1} 步参数：{step.summary}，继续自动执行！")
-        if self._worker is not None:
-            self._worker.supply_confirm_result(opt)
+        """主线程响应运行时检查点：无论弹窗确认、取消还是抛异常都用 try/finally 回填结果，彻底杜绝线程永久挂死。"""
+        opt: Optional[object] = None
+        try:
+            if self._closing:
+                return
+            self._append_log(f"⏸ 第 {step_idx + 1} 步（{step.title}）已到达检查点，正基于上一步真实画面打开确认窗口...")
+            prev_was_crop = step_idx > 0 and any(s.kind in ("track_crop", "perspective") for s in self._steps[:step_idx])
+            opt = self._open_step_dialog(
+                step,
+                sample_file=cur_input_path,
+                title_prefix=f"⏸ 任务链第 {step_idx + 1} 步实时确认（基于上一步产出）",
+                prev_was_crop=prev_was_crop,
+            )
+            if opt is not None:
+                self._append_log(f"✅ 已确认第 {step_idx + 1} 步参数：{step.summary}，继续自动执行！")
+        except Exception as exc:
+            self._append_log(f"❌ 第 {step_idx + 1} 步确认弹窗异常：{exc}")
+            opt = None
+        finally:
+            if self._worker is not None:
+                self._worker.supply_confirm_result(opt)
 
     def _on_step_progress(self, step_idx: int, total_steps: int, step_pct: float, msg: str) -> None:
         overall = ((step_idx + step_pct / 100.0) / max(1, total_steps)) * 100.0
@@ -580,7 +606,31 @@ class PipelineDialog(QDialog):
         self._last_outputs.append(out_path)
         self._append_log(f"🎉 成品已输出：{out_path}")
 
+    def _shutdown_worker(self) -> None:
+        self._closing = True
+        w = self._worker
+        if w is not None:
+            try:
+                w.disconnect()
+            except Exception:
+                pass
+            if w.isRunning():
+                w.cancel_event.set()
+                w.supply_confirm_result(None)
+                w.wait(8000)
+            self._worker = None
+
+    def done(self, result: int) -> None:
+        self._shutdown_worker()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_worker()
+        super().closeEvent(event)
+
     def _on_all_finished(self, outputs: List[str]) -> None:
+        if self._closing:
+            return
         self.btn_run.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_open_out.setEnabled(bool(outputs))
@@ -589,16 +639,20 @@ class PipelineDialog(QDialog):
         QMessageBox.information(self, "任务链完成", f"整条任务链已全部处理完成！\n共输出 {len(outputs)} 个成品，临时中间文件已自动清理。")
 
     def _on_failed(self, msg: str) -> None:
+        if self._closing:
+            return
         self.btn_run.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self._append_log(f"❌ {msg}")
         QMessageBox.warning(self, "任务链停止", msg)
 
     def _open_last_output(self) -> None:
-        if self._last_outputs and Path(self._last_outputs[0]).exists():
-            os.startfile(str(Path(self._last_outputs[0]).parent))
-        else:
-            os.startfile(self._output_dir)
+        target = (
+            Path(self._last_outputs[0]).parent
+            if (self._last_outputs and Path(self._last_outputs[0]).exists())
+            else Path(self._output_dir)
+        )
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
 
     def _append_log(self, text: str) -> None:
         self.log_box.append(text)

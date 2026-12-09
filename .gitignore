@@ -17,7 +17,7 @@ engines/geocalib/*.onnx
 engines/realesrgan/
 
 # 临时测试截图与媒体产物
-tests/_ui_shots*/
+tests/_*shots*/
 *.mp4
 *.mkv
 *.mov

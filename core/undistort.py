@@ -30,7 +30,7 @@ from .geocalib_ai import (
 )
 from .lensfun_db import LensfunProfile, get_lensfun_db
 from .media_info import ExifLensInfo, classify_media, extract_exif_lens_info
-from .perspective import PerspectiveParams, compute_output_size, order_quad_points
+from .perspective import PerspectiveParams, compute_output_size, order_quad_points, resolve_points_for_shape
 
 
 @dataclass
@@ -68,6 +68,8 @@ class UndistortParams:
     lf_k1: float = 0.0
     lf_k2: float = 0.0
     lensfun_name: str = ""
+    # 图像半短边到 Lensfun 标定像场半短边的换算系数 (lens_crop / camera_crop)，默认 1.0
+    lf_crop_ratio: float = 1.0
 
     def has_lensfun(self) -> bool:
         return self.lensfun_model in ("ptlens", "poly3", "poly5") and (
@@ -826,8 +828,17 @@ def auto_estimate_distortion(
         rec_vol = 0.0
         rec_vol_mode = "rectilinear"
 
-    # 若命中 Lensfun 实验室实测库：直接物理级零误差曲线 + GeoCalib AI 移轴扶正！
+    # 若命中 Lensfun 实验室实测库：物理级实测曲线（计入机身裁切系数换算）+ GeoCalib AI 移轴扶正！
     if lf_profile is not None and not cropped_mode:
+        crop_note = ""
+        if lf_profile.camera_crop_known and abs(lf_profile.radius_scale - 1.0) > 0.02:
+            crop_note = (
+                f"（已按机身裁切系数 {lf_profile.effective_camera_crop:.2f}x 换算标定像场半径 "
+                f"{lf_profile.radius_scale:.2f}×）"
+            )
+        elif not lf_profile.camera_crop_known:
+            crop_note = "（未在 EXIF 中识别到机身传感器裁切系数，默认按镜头标定画幅套用，如为残幅机身请复核）"
+        conf_lf = 0.98 if lf_profile.camera_crop_known else 0.78
         return DistortionDiagnosis(
             recommended_k1=0.0,
             recommended_k2=0.0,
@@ -845,14 +856,14 @@ def auto_estimate_distortion(
             lensfun_profile=lf_profile,
             geocalib_summary=geo.summary if geo.available else "",
             distortion_type=f"已精准匹配实测镜头：{lf_profile.display_name}",
-            confidence=0.98,
+            confidence=conf_lf,
             straightness_improvement=0.95,
             line_count=0,
             needs_correction=True,
             exif_summary=exif.summary if exif else "",
             reason=(
                 f"已自动匹配 Lensfun 实验室实测曲线（{lf_profile.display_name} @ {lf_profile.focal_mm:.1f}mm，"
-                f"模型 {lf_profile.model}）；"
+                f"模型 {lf_profile.model}）{crop_note}；"
                 + (f"同时 {geo.summary}。" if geo.available else "可直接物理级精准矫正。")
             ),
         )
@@ -1140,6 +1151,7 @@ def diagnosis_to_params(
         lf_k1=lf.k1 if lf is not None else 0.0,
         lf_k2=lf.k2 if lf is not None else 0.0,
         lensfun_name=lf.display_name if lf is not None else "",
+        lf_crop_ratio=lf.radius_scale if lf is not None else 1.0,
     )
 
 
@@ -1159,13 +1171,14 @@ def _lensfun_forward_ratio(r_half: np.ndarray, params: UndistortParams) -> np.nd
 
 
 def _lensfun_undistort_pixels(pts: np.ndarray, w: int, h: int, K: np.ndarray, params: UndistortParams) -> np.ndarray:
-    """将原图畸变像素点按 Lensfun 实测模型牛顿求逆回理想无畸变归一化坐标 (xu, yu)。"""
+    """将原图畸变像素点按 Lensfun 实测模型（计入机身裁切系数换算）牛顿求逆回理想无畸变归一化坐标 (xu, yu)。"""
     cx, cy = K[0, 2], K[1, 2]
     f = K[0, 0]
     half_short = max(1.0, 0.5 * float(min(w, h)))
+    crop_ratio = float(max(0.15, min(4.0, getattr(params, "lf_crop_ratio", 1.0))))
     dx = pts[:, 0] - cx
     dy = pts[:, 1] - cy
-    rd = np.sqrt(dx * dx + dy * dy) / half_short
+    rd = (np.sqrt(dx * dx + dy * dy) / half_short) * crop_ratio
     ru = rd.copy()
     for _ in range(7):
         ratio = _lensfun_forward_ratio(ru, params)
@@ -1409,12 +1422,13 @@ def build_undistort_maps(
     xu = vx / vz
     yu = vy / vz
 
-    # Step C：正向镜头畸变（Lensfun 实验室实测模型 或 全阶 Brown-Conrady [k1,k2,p1,p2,k3]）
+    # Step C：正向镜头畸变（Lensfun 实验室实测模型含机身裁切系数换算 或 全阶 Brown-Conrady [k1,k2,p1,p2,k3]）
     if params.has_lensfun():
         half_short = max(1.0, 0.5 * float(min(w, h)))
+        crop_ratio = float(max(0.15, min(4.0, getattr(params, "lf_crop_ratio", 1.0))))
         ux_px = K[0, 0] * xu
         uy_px = K[1, 1] * yu
-        r_half = np.sqrt(ux_px * ux_px + uy_px * uy_px) / half_short
+        r_half = (np.sqrt(ux_px * ux_px + uy_px * uy_px) / half_short) * crop_ratio
         ratio = _lensfun_forward_ratio(r_half, params)
         map_x = (ux_px * ratio + K[0, 2]).astype(np.float32)
         map_y = (uy_px * ratio + K[1, 2]).astype(np.float32)
@@ -1444,10 +1458,11 @@ def undistort_image(
     if params.is_identity():
         return img_bgr.copy()
 
-    # 若用户启用人像护脸模式但未传人脸框，自动检测一次
+    # 若用户启用人像护脸模式但未传人脸框，自动检测一次（4通道 BGRA 自动切前3通道）
     eff_params = params
     if params.volume_mode == "portrait_mesh" and not params.subject_boxes and params.volume_fix > 1e-3:
-        boxes = detect_edge_face_boxes(img_bgr)
+        bgr_for_det = img_bgr[:, :, :3] if (img_bgr.ndim == 3 and img_bgr.shape[2] == 4) else img_bgr
+        boxes = detect_edge_face_boxes(bgr_for_det)
         if boxes:
             eff_params = UndistortParams(**{**params.__dict__, "subject_boxes": boxes})
 
@@ -1471,10 +1486,11 @@ def build_combined_undistort_perspective_maps(
     h, w = src_shape[:2]
     umap_x, umap_y, (_, _, rw, rh), _, _ = build_undistort_maps((h, w), undistort_params)
 
-    ordered = order_quad_points(perspective_params.points)
+    target_shape = (rh, rw) if points_in_undistorted_space else (h, w)
+    ordered = resolve_points_for_shape(perspective_params, target_shape)
     out_w, out_h = compute_output_size(
         ordered,
-        (rh, rw) if points_in_undistorted_space else (h, w),
+        target_shape,
         aspect_mode=perspective_params.aspect_mode,
         custom_width=perspective_params.custom_width,
         custom_height=perspective_params.custom_height,

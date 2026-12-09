@@ -1,11 +1,12 @@
-"""通用文件/文件夹拖放辅助工具与支持框内拖拽的列表控件。"""
+"""通用文件/文件夹拖放辅助工具与支持框内拖拽的列表控件（大目录后台异步扫描，不卡主线程）。"""
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Iterable, List, Optional, Set
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QFont, QPainter, QPen
 from PySide6.QtWidgets import QListWidget, QWidget
 
@@ -14,8 +15,26 @@ from .i18n import tr_text
 from .styles import is_dark_theme
 
 
-def extract_dropped_media(urls: Iterable, allowed_types: Optional[Set[str]] = None) -> List[str]:
-    """从 Qt 拖放 URLs 中提取符合媒体类型的文件列表（自动展开拖入的文件夹一层/递归）。"""
+def has_droppable_urls(urls: Iterable, allowed_types: Optional[Set[str]] = None) -> bool:
+    """O(N_urls) 轻量悬停检测：不递归遍历目录，避免拖放大文件夹悬停时卡死主线程。"""
+    allowed = allowed_types or {"image", "video"}
+    for u in urls:
+        if not u.isLocalFile():
+            continue
+        p = Path(u.toLocalFile())
+        if p.is_dir():
+            return True
+        if p.is_file() and classify_media(str(p)) in allowed:
+            return True
+    return False
+
+
+def extract_dropped_media(
+    urls: Iterable,
+    allowed_types: Optional[Set[str]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> List[str]:
+    """从 Qt 拖放 URLs 或路径字符串中提取符合媒体类型的文件列表（支持目录递归与取消）。"""
     allowed = allowed_types or {"image", "video"}
     found: List[str] = []
     seen: Set[str] = set()
@@ -27,20 +46,44 @@ def extract_dropped_media(urls: Iterable, allowed_types: Optional[Set[str]] = No
             found.append(s)
 
     for u in urls:
-        if not u.isLocalFile():
+        if cancel_event and cancel_event.is_set():
+            break
+        if isinstance(u, (str, Path)):
+            p = Path(u)
+        elif hasattr(u, "isLocalFile") and u.isLocalFile():
+            p = Path(u.toLocalFile())
+        else:
             continue
-        p = Path(u.toLocalFile())
         if p.is_file():
             _add(p)
         elif p.is_dir():
             for child in sorted(p.rglob("*")):
+                if cancel_event and cancel_event.is_set():
+                    break
                 if child.is_file():
                     _add(child)
     return found
 
 
+class AsyncMediaScanWorker(QThread):
+    """后台异步扫描拖入的大批量文件/文件夹，避免阻塞 GUI 主线程。"""
+
+    filesReady = Signal(list)
+
+    def __init__(self, local_paths: List[str], allowed_types: Optional[Set[str]] = None) -> None:
+        super().__init__()
+        self._paths = list(local_paths)
+        self._allowed = allowed_types or {"image", "video"}
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        files = extract_dropped_media(self._paths, self._allowed, cancel_event=self.cancel_event)
+        if not self.cancel_event.is_set() and files:
+            self.filesReady.emit(files)
+
+
 class DropListWidget(QListWidget):
-    """支持直接拖动文件/文件夹进框内的待处理列表控件（带空态提示与悬停高亮反馈）。"""
+    """支持直接拖动文件/文件夹进框内的待处理列表控件（带空态提示、悬停高亮与大目录后台扫描）。"""
 
     filesDropped = Signal(list)
 
@@ -54,16 +97,15 @@ class DropListWidget(QListWidget):
         self._allowed = allowed_types
         self._empty_hint = empty_hint
         self._drag_hover = False
+        self._scan_workers: List[AsyncMediaScanWorker] = []
         self.setAcceptDrops(True)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
-            files = extract_dropped_media(event.mimeData().urls(), self._allowed)
-            if files:
-                self._drag_hover = True
-                self.viewport().update()
-                event.acceptProposedAction()
-                return
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls(), self._allowed):
+            self._drag_hover = True
+            self.viewport().update()
+            event.acceptProposedAction()
+            return
         event.ignore()
 
     def dragMoveEvent(self, event) -> None:
@@ -78,10 +120,29 @@ class DropListWidget(QListWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.viewport().update()
-        files = extract_dropped_media(event.mimeData().urls(), self._allowed)
-        if files:
-            self.filesDropped.emit(files)
-            event.acceptProposedAction()
+        local_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if not local_paths:
+            return
+        has_dir = any(Path(p).is_dir() for p in local_paths)
+        if not has_dir and len(local_paths) <= 64:
+            files = extract_dropped_media(local_paths, self._allowed)
+            if files:
+                self.filesDropped.emit(files)
+                event.acceptProposedAction()
+            return
+
+        # 包含文件夹或大批量文件时交由后台线程扫描，主界面保持流畅响应
+        worker = AsyncMediaScanWorker(local_paths, self._allowed)
+        self._scan_workers.append(worker)
+        worker.filesReady.connect(self.filesDropped.emit)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+        worker.start()
+        event.acceptProposedAction()
+
+    def _cleanup_worker(self, worker: AsyncMediaScanWorker) -> None:
+        if worker in self._scan_workers:
+            self._scan_workers.remove(worker)
+        worker.deleteLater()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)

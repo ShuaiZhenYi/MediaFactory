@@ -20,8 +20,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
+from .atomic_io import normalize_path_key
 from .enhance_ops import EnhanceParams, process_image_enhance, process_video_enhance
 from .hardware import HardwareSettings
 from .image_ops import ImageProcessOptions, process_image_file
@@ -155,19 +156,18 @@ def build_preset_template(template_key: str, media_type: str) -> List[PipelineSt
         s2 = make_default_step("perspective", media_type)
         s3 = make_default_step("enhance", media_type)
         if isinstance(s3.options, EnhanceParams):
-            s3.options.preset = "document"
-            s3.options.scale_factor = 1.5
-            s3.options.sharpen_strength = 1.1
-            s3.options.clarity_strength = 0.45
-            s3.summary = "文档/板书文字超清 · 1.5x"
+            s3.options.model_name = "realesrgan-x4plus-anime" if media_type == "image" else "realesr-animevideov3"
+            s3.options.scale_factor = 2.0
+            s3.options.ai_blend = 1.0
+            s3.summary = f"Real-ESRGAN 板书/文档清晰化 · 2.0x ({s3.options.model_name})"
         return [s1, s2, s3]
     if template_key == "restore_old_video":
         s1 = make_default_step("enhance", "video")
         if isinstance(s1.options, EnhanceParams):
-            s1.options.preset = "denoise_video"
-            s1.options.denoise_strength = 0.65
+            s1.options.model_name = "realesr-animevideov3"
             s1.options.scale_factor = 2.0
-            s1.summary = "低画质去块修复 · 2.0x 超分"
+            s1.options.ai_blend = 0.92
+            s1.summary = "Real-ESRGAN 视频画质修复 · 2.0x (realesr-animevideov3)"
         s2 = make_default_step("video_trim", "video")
         if isinstance(s2.options, VideoProcessOptions):
             s2.options.video_codec = "hevc"
@@ -260,6 +260,7 @@ def execute_pipeline(
     progress_cb: Optional[StepProgressCallback] = None,
     status_cb: Optional[StepStatusCallback] = None,
     cancel_event: Optional[threading.Event] = None,
+    reserved_outputs: Optional[Set[str]] = None,
 ) -> str:
     """顺序执行整条任务链（含运行时交互检查点挂起确认与临时中间产物自动清理），返回最终输出路径。"""
     if not steps:
@@ -277,6 +278,13 @@ def execute_pipeline(
         for idx, step in enumerate(steps):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("任务链已取消")
+
+            cur_mtype = classify_media(current_input)
+            supported_types = STEP_META.get(step.kind, {}).get("supports", {"image", "video"})
+            if cur_mtype not in supported_types:
+                raise ValueError(
+                    f"第 {idx + 1} 步「{step.title}」不支持当前媒体类型 ({cur_mtype})，请移除该步骤或更换兼容步骤。"
+                )
 
             is_intermediate = idx < total - 1
             step_opt = step.options
@@ -305,7 +313,15 @@ def execute_pipeline(
             if is_intermediate:
                 step_out = str(tmp_dir / f"step_{idx + 1}_{step.kind}.{ext}")
             else:
-                step_out = build_unique_output_path(input_path, output_dir, ext, suffix="_任务链成品")
+                step_out = build_unique_output_path(
+                    input_path,
+                    output_dir,
+                    ext,
+                    suffix="_任务链成品",
+                    reserved_paths=reserved_outputs,
+                )
+                if reserved_outputs is not None:
+                    reserved_outputs.add(normalize_path_key(step_out))
 
             if status_cb:
                 status_cb(idx, "处理中", f"正在执行 {step.title}...")

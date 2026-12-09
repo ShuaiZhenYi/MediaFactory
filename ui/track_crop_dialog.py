@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -43,26 +44,35 @@ from .interactive_canvas import SubjectTrackCanvas, bgr_to_qpixmap
 class _TrackPreviewWorker(QThread):
     """后台快速试算整段视频追踪轨迹（含出画全画面重捕获统计），方便拖时间轴检查跟随效果。"""
 
-    progress = Signal(str)
-    finishedTrack = Signal(object, object, object, object)  # raw_boxes, crop_boxes, (out_w, out_h), report
-    failed = Signal(str)
+    progress = Signal(int, str)
+    finishedTrack = Signal(int, object, object, object, object)  # seq, raw_boxes, crop_boxes, (out_w, out_h), report
+    failed = Signal(int, str)
 
-    def __init__(self, path: str, params: TrackCropParams) -> None:
+    def __init__(self, seq: int, path: str, params: TrackCropParams) -> None:
         super().__init__()
+        self._seq = seq
         self._path = path
         self._params = params
+        self.cancel_event = threading.Event()
 
     def run(self) -> None:
         try:
             raw, lost_flags, report, (sw, sh, fps) = track_video_trajectory_with_status(
                 self._path,
                 self._params,
-                progress_cb=lambda pct, msg: self.progress.emit(f"{int(pct * 2)}% | {msg}"),
+                progress_cb=lambda pct, msg: self.progress.emit(self._seq, f"{int(pct * 2)}% | {msg}"),
+                cancel_event=self.cancel_event,
             )
+            if self.cancel_event.is_set():
+                return
             crops, out_sz = smooth_crop_trajectory(raw, sw, sh, self._params, fps=fps, lost_flags=lost_flags)
-            self.finishedTrack.emit(raw, crops, out_sz, report)
+            if not self.cancel_event.is_set():
+                self.finishedTrack.emit(self._seq, raw, crops, out_sz, report)
+        except InterruptedError:
+            return
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if not self.cancel_event.is_set():
+                self.failed.emit(self._seq, str(exc))
 
 
 class TrackCropDialog(QDialog):
@@ -82,10 +92,13 @@ class TrackCropDialog(QDialog):
         self._cur_frame_idx: int = 0
 
         self._anchor_frame_idx: int = 0
+        self._anchor_bbox: Optional[BBox] = None
         self._keyframes: Dict[int, BBox] = {}
         self._tracked_raw: Optional[List[BBox]] = None
         self._tracked_crops: Optional[List[Tuple[int, int, int, int]]] = None
         self._worker: Optional[_TrackPreviewWorker] = None
+        self._retired_workers: List[QThread] = []
+        self._track_seq: int = 0
 
         self.result_tasks: List[Tuple[str, str, str, object, str]] = []
         self.run_immediately = False
@@ -94,7 +107,53 @@ class TrackCropDialog(QDialog):
         if initial_files:
             self._load_file(initial_files[0])
 
+    def _retire_worker(self, worker: Optional[_TrackPreviewWorker]) -> None:
+        if worker is None:
+            return
+        worker.cancel_event.set()
+        try:
+            worker.disconnect()
+        except Exception:
+            pass
+        if worker.isRunning():
+            if worker not in self._retired_workers:
+                self._retired_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._cleanup_retired(w))
+        else:
+            worker.deleteLater()
+
+    def _cleanup_retired(self, worker: QThread) -> None:
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+        worker.deleteLater()
+
+    def _shutdown_workers(self) -> None:
+        self._track_seq += 1
+        workers: List[QThread] = []
+        for w in (self._worker, *self._retired_workers):
+            if w is not None and w not in workers:
+                workers.append(w)
+        self._worker = None
+        for w in workers:
+            if isinstance(w, _TrackPreviewWorker):
+                w.cancel_event.set()
+            try:
+                w.disconnect()
+            except Exception:
+                pass
+            if w.isRunning():
+                w.wait(5000)
+        self._retired_workers.clear()
+
+    def done(self, result: int) -> None:
+        self._shutdown_workers()
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+        super().done(result)
+
     def closeEvent(self, event) -> None:
+        self._shutdown_workers()
         if self._cap is not None:
             self._cap.release()
             self._cap = None
@@ -274,6 +333,11 @@ class TrackCropDialog(QDialog):
             self._cap.release()
             self._cap = None
 
+        self._track_seq += 1
+        self._retire_worker(self._worker)
+        self._worker = None
+        self.btn_test_track.setEnabled(True)
+
         self._file_path = fpath
         self._media_type = mtype
         self._keyframes.clear()
@@ -281,6 +345,7 @@ class TrackCropDialog(QDialog):
         self._tracked_crops = None
         self._cur_frame_idx = 0
         self._anchor_frame_idx = 0
+        self._anchor_bbox = None
 
         try:
             if mtype == "image":
@@ -335,6 +400,8 @@ class TrackCropDialog(QDialog):
             init_box = ((w - bw) * 0.5, (h - bh) * 0.5, bw, bh)
             self.track_status_lbl.setText("请在左侧画面上直接按住左键拉框，选中你要跟随的人物或物品。")
 
+        self._anchor_frame_idx = 0
+        self._anchor_bbox = tuple(float(v) for v in init_box)  # type: ignore[assignment]
         self.canvas.set_frame(self._frame_bgr, bbox=init_box)
         self._refresh_crop_overlay()
 
@@ -368,6 +435,7 @@ class TrackCropDialog(QDialog):
             return
         box, tag = subjects[0]
         self._anchor_frame_idx = self._cur_frame_idx
+        self._anchor_bbox = tuple(float(v) for v in box)  # type: ignore[assignment]
         self._tracked_raw = None
         self._tracked_crops = None
         self.canvas.set_boxes(box)
@@ -375,16 +443,18 @@ class TrackCropDialog(QDialog):
         self._refresh_crop_overlay()
 
     def _on_bbox_drawn(self, bbox: BBox) -> None:
-        # 每次重新画框，清除旧的试算轨迹并把当前帧记为基准锚帧
-        if self._tracked_raw is None:
-            self._anchor_frame_idx = self._cur_frame_idx
+        # 用户每次手动画框时，更新权威锚帧与锚框并作废旧试算轨迹，防止预览帧与导出起点错位
+        self._anchor_frame_idx = self._cur_frame_idx
+        self._anchor_bbox = tuple(float(v) for v in bbox)  # type: ignore[assignment]
+        self._tracked_raw = None
+        self._tracked_crops = None
         self._refresh_crop_overlay()
 
     def _add_keyframe(self) -> None:
         box = self.canvas.get_bbox()
         if box is None:
             return
-        self._keyframes[self._cur_frame_idx] = box
+        self._keyframes[self._cur_frame_idx] = tuple(float(v) for v in box)  # type: ignore[assignment]
         self._tracked_raw = None
         self._tracked_crops = None
         self.track_status_lbl.setText(f"📌 已记录第 {self._cur_frame_idx} 帧为纠偏关键帧（共 {len(self._keyframes)} 个关键帧），点击试算或立即执行生效。")
@@ -425,7 +495,8 @@ class TrackCropDialog(QDialog):
         self.crop_preview.setPixmap(pm)
 
     def _build_params(self) -> TrackCropParams:
-        box = self.canvas.get_bbox()
+        # 始终优先使用权威锚框 + 锚帧，杜绝试算后拖动时间轴把后续帧的追踪框误配给旧锚帧
+        box = self._anchor_bbox if self._anchor_bbox is not None else self.canvas.get_bbox()
         assert box is not None
         return TrackCropParams(
             init_bbox=box,
@@ -444,17 +515,29 @@ class TrackCropDialog(QDialog):
         )
 
     def _run_track_preview(self) -> None:
-        if not self._file_path or self._media_type != "video" or self.canvas.get_bbox() is None:
+        if not self._file_path or self._media_type != "video":
             return
+        if self._anchor_bbox is None and self.canvas.get_bbox() is None:
+            return
+        self._track_seq += 1
+        seq = self._track_seq
+        self._retire_worker(self._worker)
         self.btn_test_track.setEnabled(False)
         self.track_status_lbl.setText("⏳ 正在高速追踪整段视频轨迹...")
-        self._worker = _TrackPreviewWorker(self._file_path, self._build_params())
-        self._worker.progress.connect(lambda msg: self.track_status_lbl.setText(f"⏳ {msg}"))
+        self._worker = _TrackPreviewWorker(seq, self._file_path, self._build_params())
+        self._worker.progress.connect(self._on_track_preview_progress)
         self._worker.finishedTrack.connect(self._on_track_preview_done)
         self._worker.failed.connect(self._on_track_preview_fail)
         self._worker.start()
 
-    def _on_track_preview_done(self, raw_boxes, crop_boxes, out_sz, report: TrackTrajectoryReport) -> None:
+    def _on_track_preview_progress(self, seq: int, msg: str) -> None:
+        if seq != self._track_seq:
+            return
+        self.track_status_lbl.setText(f"⏳ {msg}")
+
+    def _on_track_preview_done(self, seq: int, raw_boxes, crop_boxes, out_sz, report: TrackTrajectoryReport) -> None:
+        if seq != self._track_seq:
+            return
         self.btn_test_track.setEnabled(True)
         self._tracked_raw = raw_boxes
         self._tracked_crops = crop_boxes
@@ -465,12 +548,14 @@ class TrackCropDialog(QDialog):
         self.track_status_lbl.setText(f"✅ 轨迹试算完成{extra}！拖下方时间轴即可实时检查云台跟随效果。")
         self._on_slider_moved(self._cur_frame_idx)
 
-    def _on_track_preview_fail(self, err: str) -> None:
+    def _on_track_preview_fail(self, seq: int, err: str) -> None:
+        if seq != self._track_seq:
+            return
         self.btn_test_track.setEnabled(True)
         self.track_status_lbl.setText(f"试算失败: {err}")
 
     def _accept(self, run_now: bool) -> None:
-        if not self._file_path or self.canvas.get_bbox() is None:
+        if not self._file_path or (self._anchor_bbox is None and self.canvas.get_bbox() is None):
             QMessageBox.warning(self, "未完成选择", "请先选择视频或图片，并在画面中框选要跟随的目标。")
             return
         params = self._build_params()

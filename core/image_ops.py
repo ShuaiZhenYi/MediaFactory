@@ -123,22 +123,33 @@ def _apply_transform_and_color(img: np.ndarray, opt: ImageProcessOptions) -> np.
     elif opt.flip_v:
         res = cv2.flip(res, 0)
 
+    has_alpha = res.ndim == 3 and res.shape[2] == 4
+    alpha = res[:, :, 3] if has_alpha else None
+    bgr = res[:, :, :3] if has_alpha else res
+
     if opt.brightness != 0 or abs(opt.contrast - 1.0) > 1e-3:
-        res = cv2.convertScaleAbs(res, alpha=opt.contrast, beta=opt.brightness)
+        # 严禁使用 cv2.convertScaleAbs（取绝对值会导致负亮度暗部反折变亮）
+        bgr = np.clip(
+            bgr.astype(np.float32) * float(opt.contrast) + float(opt.brightness),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
 
     if opt.grayscale:
-        gray = cv2.cvtColor(res, cv2.COLOR_BGR2GRAY)
-        res = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     elif abs(opt.saturation - 1.0) > 1e-3:
-        hsv = cv2.cvtColor(res, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
         hsv[:, :, 1] = np.clip(hsv[:, :, 1] * opt.saturation, 0, 255)
-        res = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        bgr = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
     if opt.sharpen > 1e-3:
-        blur = cv2.GaussianBlur(res, (0, 0), 1.3)
-        res = cv2.addWeighted(res, 1.0 + opt.sharpen, blur, -opt.sharpen, 0)
+        blur = cv2.GaussianBlur(bgr, (0, 0), 1.3)
+        bgr = cv2.addWeighted(bgr, 1.0 + opt.sharpen, blur, -opt.sharpen, 0)
 
-    return res
+    if alpha is not None:
+        return np.dstack([bgr, alpha])
+    return bgr
 
 
 def process_image_file(
@@ -161,17 +172,34 @@ def process_image_file(
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("任务已取消")
 
+    needs_8bit_ops = bool(
+        options.enable_undistort
+        or options.enable_perspective
+        or (options.board_enhance and options.board_enhance != "none")
+        or options.brightness != 0
+        or abs(options.contrast - 1.0) > 1e-3
+        or abs(options.saturation - 1.0) > 1e-3
+        or options.sharpen > 1e-3
+        or options.grayscale
+    )
+
     _emit(10.0, f"读取图像 ({engine_tag})")
-    img = imread_unicode(input_path, apply_exif_orientation=True)
+    img = imread_unicode(
+        input_path,
+        apply_exif_orientation=True,
+        preserve_alpha=True,
+        preserve_bitdepth=(not needs_8bit_ops),
+    )
 
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("任务已取消")
 
-    # 决定去畸变参数（支持批量逐图三引擎 AI 自动检测）
+    # 决定去畸变参数（支持批量逐图三引擎 AI 自动检测；4通道 BGRA 诊断时自动使用 BGR）
     u_params = options.undistort
     if options.enable_undistort and options.auto_detect_undistort:
         _emit(25.0, "GeoCalib AI + Lensfun 智能分析镜头畸变...")
-        diag = auto_estimate_distortion(img, file_path=input_path)
+        diag_bgr = img[:, :, :3] if (img.ndim == 3 and img.shape[2] == 4) else img
+        diag = auto_estimate_distortion(diag_bgr, file_path=input_path)
         u_params = diagnosis_to_params(
             diag,
             auto_crop=u_params.auto_crop if u_params else True,

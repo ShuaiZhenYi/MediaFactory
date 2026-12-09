@@ -16,7 +16,9 @@ from __future__ import annotations
 import math
 import os
 import queue
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,14 +28,24 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from .atomic_io import staged_output_path
 from .hardware import (
     CREATE_NO_WINDOW,
     HardwareSettings,
     apply_opencl_setting,
     detect_hardware,
-    resolve_video_encoder,
 )
 from .media_info import imread_unicode, imwrite_unicode, probe_media
+from .video_io import (
+    StderrDrainer,
+    VideoFrameStream,
+    adapt_encoder_for_hdr,
+    build_color_metadata_args,
+    drain_queue,
+    get_with_abort,
+    put_with_abort,
+    terminate_process_safely,
+)
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -732,30 +744,45 @@ def track_video_trajectory_with_status(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
     track_max_width: int = 640,
+    prefix_mem_budget_bytes: int = 96 * 1024 * 1024,
 ) -> Tuple[List[BBox], List[bool], TrackTrajectoryReport, Tuple[int, int, float]]:
-    """高速扫描整段视频生成逐帧目标追踪框 + 丢失状态标记 + 重捕获统计。"""
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise ValueError(f"无法打开视频: {video_path}")
+    """高速扫描整段视频生成逐帧目标追踪框 + 丢失状态标记 + 重捕获统计。
 
-    try:
-        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    内存安全保证：
+    - 锚点在首帧 (anchor_idx == 0)：单遍流式前向，O(1) 内存。
+    - 锚点在视频中间 (anchor_idx > 0)：
+      * 锚点之后的整段视频采用纯流式前向追踪，0 帧缓存在内存；
+      * 锚点之前的前缀段超过 `prefix_mem_budget_bytes` (默认 96 MiB) 时自动溢出至临时 JPEG 缓冲目录，
+        倒序回溯完毕立即清理，彻底杜绝长视频内存爆炸，同时避免 seek 漂移。
+    """
+    caps = detect_hardware()
+    info = probe_media(video_path)
+
+    with VideoFrameStream(
+        video_path,
+        info,
+        ffmpeg_path=caps.ffmpeg_path,
+        prefer_16bit_hdr=False,
+    ) as stream:
+        src_w, src_h = stream.width, stream.height
+        fps = stream.fps
+        total = stream.estimated_frames or info.frame_count
 
         scale = min(1.0, float(track_max_width) / float(max(1, src_w)))
         small_w = max(64, int(round(src_w * scale)))
         small_h = max(64, int(round(src_h * scale)))
 
         key_map: Dict[int, BBox] = dict(params.keyframes)
-        anchor_idx = max(0, params.init_frame_idx)
+        anchor_idx = max(0, int(params.init_frame_idx))
         key_map[anchor_idx] = params.init_bbox
 
         def _scale_box(b: BBox, s: float) -> BBox:
             return (b[0] * s, b[1] * s, b[2] * s, b[3] * s)
 
-        # 锚点在开头：单遍流式前向追踪，零内存峰值
+        def _resize_small(frame: np.ndarray) -> np.ndarray:
+            return cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA) if scale < 1.0 else frame
+
+        # 锚点在开头：单遍流式前向追踪，O(1) 内存
         if anchor_idx == 0:
             tracker = SmartHybridTracker()
             boxes: List[BBox] = []
@@ -765,10 +792,10 @@ def track_video_trajectory_with_status(
             while True:
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("任务已取消")
-                ok, frame = cap.read()
+                ok, frame = stream.read()
                 if not ok or frame is None:
                     break
-                small = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA) if scale < 1.0 else frame
+                small = _resize_small(frame)
                 if idx in key_map:
                     sb = _scale_box(key_map[idx], scale)
                     tracker.init(small, sb)
@@ -793,66 +820,113 @@ def track_video_trajectory_with_status(
             )
             return boxes, lost_flags, report, (src_w, src_h, fps)
 
-        # 锚点在视频中间：双向追踪，首尾全覆盖
-        frames_small: List[np.ndarray] = []
-        while True:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("任务已取消")
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            small = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA) if scale < 1.0 else frame
-            frames_small.append(small)
+        # 锚点在视频中间：前缀有界内存/临时磁盘缓冲 + 锚点后纯流式前向 + 前缀倒序回溯
+        small_frame_bytes = max(1, small_w * small_h * 3)
+        use_disk_prefix = (anchor_idx + 1) * small_frame_bytes > max(small_frame_bytes, int(prefix_mem_budget_bytes))
+        prefix_tmp_dir: Optional[Path] = Path(tempfile.mkdtemp(prefix="mf_trk_pre_")) if use_disk_prefix else None
+        prefix_mem: List[np.ndarray] = []
+        anchor_small: Optional[np.ndarray] = None
+        last_small: Optional[np.ndarray] = None
 
-        n_frames = len(frames_small)
-        if n_frames == 0:
-            return [], [], TrackTrajectoryReport(), (src_w, src_h, fps)
-        anchor_idx = min(anchor_idx, n_frames - 1)
-        boxes = [params.init_bbox] * n_frames
-        lost_flags = [False] * n_frames
-
+        boxes = []
+        lost_flags = []
         fwd = SmartHybridTracker()
-        fwd.init(frames_small[anchor_idx], _scale_box(key_map[anchor_idx], scale))
-        boxes[anchor_idx] = key_map[anchor_idx]
-        for i in range(anchor_idx + 1, n_frames):
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("任务已取消")
-            if i in key_map:
-                fwd.init(frames_small[i], _scale_box(key_map[i], scale))
-                boxes[i] = key_map[i]
-                lost_flags[i] = False
-            else:
-                sb, _ = fwd.update(frames_small[i], allow_scale=params.dynamic_zoom, enable_redetect=params.enable_redetect)
-                boxes[i] = _scale_box(sb, 1.0 / scale)
-                lost_flags[i] = fwd.is_lost
+        fwd_initialized = False
+        idx = 0
+        last_report = time.perf_counter()
 
-        reacq_total = fwd.reacquired_events
-        if anchor_idx > 0:
-            bwd = SmartHybridTracker()
-            bwd.init(frames_small[anchor_idx], _scale_box(key_map[anchor_idx], scale))
-            for i in range(anchor_idx - 1, -1, -1):
+        try:
+            while True:
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("任务已取消")
-                if i in key_map:
-                    bwd.init(frames_small[i], _scale_box(key_map[i], scale))
-                    boxes[i] = key_map[i]
-                    lost_flags[i] = False
-                else:
-                    sb, _ = bwd.update(frames_small[i], allow_scale=params.dynamic_zoom, enable_redetect=params.enable_redetect)
-                    boxes[i] = _scale_box(sb, 1.0 / scale)
-                    lost_flags[i] = bwd.is_lost
-            reacq_total += bwd.reacquired_events
+                ok, frame = stream.read()
+                if not ok or frame is None:
+                    break
+                small = _resize_small(frame)
+                last_small = small
 
-        report = TrackTrajectoryReport(
-            total_frames=n_frames,
-            lost_frames=sum(1 for f in lost_flags if f),
-            reacquired_count=reacq_total,
-        )
-        if progress_cb:
-            progress_cb(45.0, f"双向追踪完成 ({n_frames} 帧 · 重捕获 {reacq_total} 次)")
-        return boxes, lost_flags, report, (src_w, src_h, fps)
-    finally:
-        cap.release()
+                if idx < anchor_idx:
+                    if prefix_tmp_dir is not None:
+                        ok_w = cv2.imwrite(str(prefix_tmp_dir / f"{idx:07d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        if not ok_w:
+                            raise IOError(f"写入追踪前缀缓存帧失败: {idx}")
+                    else:
+                        prefix_mem.append(small)
+                    boxes.append(params.init_bbox)
+                    lost_flags.append(False)
+                elif idx == anchor_idx:
+                    anchor_small = small
+                    fwd.init(small, _scale_box(key_map[anchor_idx], scale))
+                    fwd_initialized = True
+                    boxes.append(key_map[anchor_idx])
+                    lost_flags.append(False)
+                else:
+                    # 锚点之后纯流式前向，不缓存任何帧
+                    if idx in key_map:
+                        fwd.init(small, _scale_box(key_map[idx], scale))
+                        boxes.append(key_map[idx])
+                        lost_flags.append(False)
+                    else:
+                        sb, _ = fwd.update(small, allow_scale=params.dynamic_zoom, enable_redetect=params.enable_redetect)
+                        boxes.append(_scale_box(sb, 1.0 / scale))
+                        lost_flags.append(fwd.is_lost)
+
+                idx += 1
+                now = time.perf_counter()
+                if progress_cb and (now - last_report >= 0.2):
+                    last_report = now
+                    pct = min(32.0, (idx / max(1, total)) * 32.0) if total > 0 else 18.0
+                    progress_cb(pct, f"双向流式追踪（前向 {idx}/{total if total > 0 else '?'} 帧）")
+
+            n_frames = len(boxes)
+            if n_frames == 0:
+                return [], [], TrackTrajectoryReport(), (src_w, src_h, fps)
+
+            # 若 anchor_idx 超出实际总帧数，自动回退到最后一帧作为锚点
+            eff_anchor = min(anchor_idx, n_frames - 1)
+            if not fwd_initialized:
+                anchor_small = last_small
+                assert anchor_small is not None
+                boxes[eff_anchor] = key_map.get(eff_anchor, params.init_bbox)
+                lost_flags[eff_anchor] = False
+
+            reacq_total = fwd.reacquired_events if fwd_initialized else 0
+            if eff_anchor > 0 and anchor_small is not None:
+                bwd = SmartHybridTracker()
+                anchor_box = key_map.get(eff_anchor, params.init_bbox)
+                bwd.init(anchor_small, _scale_box(anchor_box, scale))
+                for bi in range(eff_anchor - 1, -1, -1):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("任务已取消")
+                    if prefix_tmp_dir is not None:
+                        sm_b = cv2.imread(str(prefix_tmp_dir / f"{bi:07d}.jpg"), cv2.IMREAD_COLOR)
+                        if sm_b is None:
+                            raise IOError(f"读取追踪前缀缓存帧失败: {bi}")
+                    else:
+                        sm_b = prefix_mem[bi]
+
+                    if bi in key_map:
+                        bwd.init(sm_b, _scale_box(key_map[bi], scale))
+                        boxes[bi] = key_map[bi]
+                        lost_flags[bi] = False
+                    else:
+                        sb, _ = bwd.update(sm_b, allow_scale=params.dynamic_zoom, enable_redetect=params.enable_redetect)
+                        boxes[bi] = _scale_box(sb, 1.0 / scale)
+                        lost_flags[bi] = bwd.is_lost
+                reacq_total += bwd.reacquired_events
+
+            report = TrackTrajectoryReport(
+                total_frames=n_frames,
+                lost_frames=sum(1 for f in lost_flags if f),
+                reacquired_count=reacq_total,
+            )
+            if progress_cb:
+                progress_cb(45.0, f"双向追踪完成 ({n_frames} 帧 · 重捕获 {reacq_total} 次)")
+            return boxes, lost_flags, report, (src_w, src_h, fps)
+        finally:
+            prefix_mem.clear()
+            if prefix_tmp_dir is not None:
+                shutil.rmtree(prefix_tmp_dir, ignore_errors=True)
 
 
 def track_video_trajectory(
@@ -881,7 +955,7 @@ def crop_single_image_subject(
         raise InterruptedError("任务已取消")
     if progress_cb:
         progress_cb(20.0, "读取图像并计算主体构图")
-    img = imread_unicode(input_path)
+    img = imread_unicode(input_path, preserve_alpha=True)
     h, w = img.shape[:2]
     bx, by, bw, bh = params.init_bbox
     cx, cy = bx + bw * 0.5, by + bh * 0.5
@@ -907,7 +981,7 @@ def _extract_subpixel_patch(
     sx = float(out_w) / max(1.0, cw)
     sy = float(out_h) / max(1.0, ch)
     M = np.array([[sx, 0.0, -x1 * sx], [0.0, sy, -y1 * sy]], dtype=np.float32)
-    if use_ocl:
+    if use_ocl and frame_bgr.dtype == np.uint8:
         u_out = cv2.warpAffine(
             cv2.UMat(frame_bgr), M, (out_w, out_h),
             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
@@ -927,7 +1001,7 @@ def process_video_track_crop(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    """执行完整「人物/物品跟随剪切」视频管线（追踪+出画重捕 -> 死区稳重云台平滑 -> 亚像素裁剪 + NVENC 硬编）。"""
+    """执行完整「人物/物品跟随剪切」视频管线（流式追踪+出画重捕 -> 死区稳重云台平滑 -> VFR/HDR 亚像素裁剪 + 原子发布）。"""
     caps = detect_hardware()
     ff = caps.ffmpeg_path
     if not ff:
@@ -952,111 +1026,150 @@ def process_video_track_crop(
         raw_boxes, src_w, src_h, params, fps=fps, lost_flags=lost_flags
     )
 
-    # Pass 3: 异步读帧 + 亚像素防抖裁剪 + FFmpeg NVENC 硬编码直出（保留音轨）
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    enc = resolve_video_encoder(params.video_codec, caps, hw_settings, quality_crf=params.quality_crf)
+    # Pass 3: 无死锁异步读帧 + VFR/16-bit HDR 保留 + 亚像素防抖裁剪 + 原子发布
+    with VideoFrameStream(
+        input_path,
+        info,
+        ffmpeg_path=ff,
+        prefer_16bit_hdr=True,
+    ) as stream:
+        preserve_hdr = bool(stream.hdr_preserved or stream.is_16bit)
+        enc = adapt_encoder_for_hdr(
+            params.video_codec,
+            info,
+            preserve_hdr=preserve_hdr,
+            caps=caps,
+            hw_settings=hw_settings,
+            quality_crf=params.quality_crf,
+        )
+        color_args = build_color_metadata_args(info, preserve_hdr=preserve_hdr)
 
-    cmd = [
-        ff, "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-pix_fmt", "bgr24",
-        "-s", f"{out_w}x{out_h}",
-        "-r", f"{fps:.4f}",
-        "-i", "-",
-    ]
-    has_audio = info.has_audio and params.audio_mode != "mute"
-    if has_audio:
-        cmd += ["-i", input_path, "-map", "0:v:0", "-map", "1:a:0?"]
-    cmd += list(enc["args"])
-    if has_audio:
-        cmd += ["-c:a", "copy", "-shortest"]
-    else:
-        cmd += ["-an"]
-    if params.output_format.lower() in ("mp4", "mov"):
-        cmd += ["-movflags", "+faststart"]
-    cmd.append(output_path)
+        frame_q: "queue.Queue[Optional[Tuple[int, np.ndarray]]]" = queue.Queue(maxsize=8)
+        stop_reader = threading.Event()
+        reader_err: List[BaseException] = []
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        bufsize=16 * 1024 * 1024,
-        creationflags=CREATE_NO_WINDOW,
-    )
+        def _is_aborted() -> bool:
+            return stop_reader.is_set() or (cancel_event is not None and cancel_event.is_set())
 
-    cap = cv2.VideoCapture(input_path)
-    frame_q: "queue.Queue[Optional[Tuple[int, np.ndarray]]]" = queue.Queue(maxsize=12)
-    stop_reader = threading.Event()
-
-    def _reader() -> None:
-        idx = 0
-        try:
-            while not stop_reader.is_set() and idx < len(crop_rects_f):
-                ok, fr = cap.read()
-                if not ok or fr is None:
-                    break
-                frame_q.put((idx, fr))
-                idx += 1
-        finally:
-            frame_q.put(None)
-
-    rt = threading.Thread(target=_reader, daemon=True)
-    rt.start()
-
-    engine_tag = f"FollowTrack + {enc['label']}"
-    processed = 0
-    total_n = len(crop_rects_f)
-    last_rep = time.perf_counter()
-
-    try:
-        assert proc.stdin is not None
-        while True:
-            if cancel_event and cancel_event.is_set():
+        def _reader() -> None:
+            idx = 0
+            try:
+                while not _is_aborted() and idx < len(crop_rects_f):
+                    ok, fr = stream.read()
+                    if not ok or fr is None:
+                        break
+                    if not put_with_abort(frame_q, (idx, fr), _is_aborted):
+                        break
+                    idx += 1
+            except BaseException as exc:
+                reader_err.append(exc)
                 stop_reader.set()
-                proc.terminate()
-                raise InterruptedError("任务已取消")
-            item = frame_q.get()
-            if item is None:
-                break
-            idx, fr = item
-            patch = _extract_subpixel_patch(fr, crop_rects_f[idx], out_w, out_h, use_ocl=use_ocl)
-            try:
-                proc.stdin.write(memoryview(np.ascontiguousarray(patch)))
-            except BrokenPipeError:
-                break
-            processed += 1
-            now = time.perf_counter()
-            if progress_cb and (now - last_rep >= 0.25):
-                last_rep = now
-                pct = 50.0 + min(49.0, (processed / max(1, total_n)) * 49.0)
-                spd = processed / max(0.01, now - t0)
-                progress_cb(pct, f"{engine_tag} · {spd:.1f} fps")
+            finally:
+                put_with_abort(frame_q, None, _is_aborted)
+
+        engine_tag = f"FollowTrack + {enc['label']}"
+        processed = 0
+        total_n = len(crop_rects_f)
+        last_rep = time.perf_counter()
+
+        proc: Optional[subprocess.Popen] = None
+        stderr_drainer: Optional[StderrDrainer] = None
+        rt = threading.Thread(target=_reader, daemon=True)
 
         try:
-            proc.stdin.close()
-        except Exception:
-            pass
-        stderr_msg = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"跟随剪切视频编码失败 (code={rc}): {stderr_msg[-400:]}")
+            with staged_output_path(output_path) as staged_out:
+                cmd = [
+                    ff, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "rawvideo", "-vcodec", "rawvideo",
+                    "-pix_fmt", stream.raw_pix_fmt,
+                    "-s", f"{out_w}x{out_h}",
+                    "-r", f"{stream.fps:.6f}",
+                    "-i", "-",
+                ]
+                has_audio = params.audio_mode != "mute" and (info.has_audio or not info.audio_probed)
+                if has_audio:
+                    cmd += ["-i", input_path, "-map", "0:v:0", "-map", "1:a?"]
+                cmd += list(enc["args"])
+                cmd += color_args
+                if has_audio:
+                    # 不加 -shortest，避免短音轨截断视频尾部
+                    cmd += ["-c:a", "copy"]
+                else:
+                    cmd += ["-an"]
+                if params.output_format.lower() in ("mp4", "mov"):
+                    cmd += ["-movflags", "+faststart"]
+                cmd.append(staged_out)
 
-        elapsed = max(0.01, time.perf_counter() - t0)
-        if progress_cb:
-            progress_cb(100.0, f"完成 ({elapsed:.1f}s · {out_w}×{out_h} · {engine_tag})")
-        return engine_tag
-    except Exception:
-        stop_reader.set()
-        if proc.poll() is None:
-            proc.kill()
-        if os.path.exists(output_path):
-            try:
-                os.remove(output_path)
-            except OSError:
-                pass
-        raise
-    finally:
-        stop_reader.set()
-        rt.join(timeout=2.0)
-        cap.release()
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    bufsize=16 * 1024 * 1024,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                stderr_drainer = StderrDrainer(proc.stderr, max_lines=40)
+                rt.start()
+
+                assert proc.stdin is not None
+                expected_dtype = np.uint16 if stream.is_16bit else np.uint8
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        stop_reader.set()
+                        raise InterruptedError("任务已取消")
+                    got, item = get_with_abort(frame_q, _is_aborted)
+                    if not got or item is None:
+                        break
+                    idx, fr = item
+                    patch = _extract_subpixel_patch(
+                        fr, crop_rects_f[idx], out_w, out_h, use_ocl=(use_ocl and not stream.is_16bit)
+                    )
+                    if patch.dtype != expected_dtype:
+                        patch = patch.astype(expected_dtype)
+                    try:
+                        proc.stdin.write(memoryview(np.ascontiguousarray(patch)))
+                    except BrokenPipeError:
+                        stop_reader.set()
+                        break
+                    processed += 1
+                    now = time.perf_counter()
+                    if progress_cb and (now - last_rep >= 0.25):
+                        last_rep = now
+                        pct = 50.0 + min(49.0, (processed / max(1, total_n)) * 49.0)
+                        spd = processed / max(0.01, now - t0)
+                        progress_cb(pct, f"{engine_tag} · {spd:.1f} fps")
+
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("任务已取消")
+                if reader_err:
+                    raise reader_err[0]
+
+                try:
+                    if proc.stdin is not None and not proc.stdin.closed:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                rc = proc.wait()
+                stderr_msg = stderr_drainer.join(timeout=2.0) if stderr_drainer else ""
+                if rc != 0:
+                    raise RuntimeError(f"跟随剪切视频编码失败 (code={rc}): {stderr_msg[-400:]}")
+                if processed <= 0:
+                    raise RuntimeError("跟随剪切未编码任何有效帧")
+
+            elapsed = max(0.01, time.perf_counter() - t0)
+            if progress_cb:
+                progress_cb(100.0, f"完成 ({elapsed:.1f}s · {out_w}×{out_h} · {engine_tag})")
+            return engine_tag
+        except BaseException:
+            stop_reader.set()
+            drain_queue(frame_q)
+            terminate_process_safely(proc)
+            raise
+        finally:
+            stop_reader.set()
+            drain_queue(frame_q)
+            if rt.is_alive():
+                rt.join(timeout=2.0)
+            terminate_process_safely(proc)
+            if stderr_drainer is not None:
+                stderr_drainer.join(timeout=1.0)

@@ -56,10 +56,12 @@ from .interactive_canvas import CompareCanvas
 
 
 class _DiagnosisWorker(QThread):
-    finishedDiag = Signal(object)
+    finishedDiag = Signal(int, object)
+    failedDiag = Signal(int, str)
 
     def __init__(
         self,
+        seq: int,
         img_bgr: np.ndarray,
         file_path: Optional[str],
         cropped_mode: bool,
@@ -68,7 +70,8 @@ class _DiagnosisWorker(QThread):
         focal_scale: float,
     ) -> None:
         super().__init__()
-        self._img = img_bgr
+        self._seq = seq
+        self._img = img_bgr.copy()
         self._path = file_path
         self._cropped = cropped_mode
         self._cx = init_cx
@@ -76,28 +79,41 @@ class _DiagnosisWorker(QThread):
         self._fscale = focal_scale
 
     def run(self) -> None:
-        diag = auto_estimate_distortion(
-            self._img,
-            file_path=self._path,
-            cropped_mode=self._cropped,
-            init_cx=self._cx,
-            init_cy=self._cy,
-            focal_scale=self._fscale,
-            use_ai=True,
-        )
-        self.finishedDiag.emit(diag)
+        try:
+            diag = auto_estimate_distortion(
+                self._img,
+                file_path=self._path,
+                cropped_mode=self._cropped,
+                init_cx=self._cx,
+                init_cy=self._cy,
+                focal_scale=self._fscale,
+                use_ai=True,
+            )
+            if not self.isInterruptionRequested():
+                self.finishedDiag.emit(self._seq, diag)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failedDiag.emit(self._seq, str(exc))
 
 
 class _UprightWorker(QThread):
-    finishedUp = Signal(object)
+    finishedUp = Signal(int, object)
+    failedUp = Signal(int, str)
 
-    def __init__(self, img_bgr: np.ndarray, cur_params: UndistortParams) -> None:
+    def __init__(self, seq: int, img_bgr: np.ndarray, cur_params: UndistortParams) -> None:
         super().__init__()
-        self._img = img_bgr
+        self._seq = seq
+        self._img = img_bgr.copy()
         self._params = cur_params
 
     def run(self) -> None:
-        self.finishedUp.emit(auto_estimate_upright(self._img, self._params, use_ai=True))
+        try:
+            up = auto_estimate_upright(self._img, self._params, use_ai=True)
+            if not self.isInterruptionRequested():
+                self.finishedUp.emit(self._seq, up)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failedUp.emit(self._seq, str(exc))
 
 
 class UndistortDialog(QDialog):
@@ -115,6 +131,9 @@ class UndistortDialog(QDialog):
         self._cached_face_boxes: Tuple[Tuple[float, float, float, float], ...] = ()
         self._worker: Optional[_DiagnosisWorker] = None
         self._up_worker: Optional[_UprightWorker] = None
+        self._retired_workers: List[QThread] = []
+        self._diag_seq: int = 0
+        self._up_seq: int = 0
         self._updating_controls = False
 
         # 光心、真实焦距与当前激活的 Lensfun 实测配置
@@ -670,6 +689,11 @@ class UndistortDialog(QDialog):
         extra = f" 等 {len(self._files)} 个文件" if len(self._files) > 1 else ""
         self.file_label.setText(f"{'🎬' if mtype == 'video' else '🖼️'} {Path(first).name}{extra} ({w}×{h})")
         self.canvas.set_images(self._preview_src, self._preview_src, reset_zoom=True)
+        # 切换素材时作废并安全退休上一轮所有后台线程，防止旧结果回写或 QThread 运行中被销毁
+        self._up_seq += 1
+        self._retire_worker(self._up_worker)
+        self._up_worker = None
+        self.btn_upright.setEnabled(True)
         self._start_auto_diagnosis()
 
     def _reload_video_frame(self) -> None:
@@ -723,16 +747,81 @@ class UndistortDialog(QDialog):
         )
         self._refresh_preview()
 
+    # ---------- 后台线程安全生命周期管理 ----------
+
+    def _retire_worker(self, worker: Optional[QThread]) -> None:
+        if worker is None:
+            return
+        try:
+            worker.disconnect()
+        except Exception:
+            pass
+        if worker.isRunning():
+            worker.requestInterruption()
+            if worker not in self._retired_workers:
+                self._retired_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._cleanup_retired_worker(w))
+        else:
+            worker.deleteLater()
+
+    def _cleanup_retired_worker(self, worker: QThread) -> None:
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+        worker.deleteLater()
+
+    def _shutdown_all_workers(self) -> None:
+        self._diag_seq += 1
+        self._up_seq += 1
+        workers: List[QThread] = []
+        for w in (self._worker, self._up_worker, *self._retired_workers):
+            if w is not None and w not in workers:
+                workers.append(w)
+        self._worker = None
+        self._up_worker = None
+        for w in workers:
+            try:
+                w.disconnect()
+            except Exception:
+                pass
+            if w.isRunning():
+                w.requestInterruption()
+                w.quit()
+                w.wait(5000)
+        self._retired_workers.clear()
+
+    def done(self, result: int) -> None:
+        self._shutdown_all_workers()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_all_workers()
+        super().closeEvent(event)
+
     # ---------- 自动移轴扶正 ----------
 
     def _start_auto_upright(self) -> None:
         if self._frame_bgr is None:
             return
+        self._up_seq += 1
+        seq = self._up_seq
+        self._retire_worker(self._up_worker)
         self.btn_upright.setEnabled(False)
         self.diag_reason_lbl.setText("⏳ 正在运行 GeoCalib AI 重力场分析，计算 3D 移轴扶正角度...")
-        self._up_worker = _UprightWorker(self._frame_bgr, self._current_params())
-        self._up_worker.finishedUp.connect(self._on_upright_done)
+        self._up_worker = _UprightWorker(seq, self._frame_bgr, self._current_params())
+        self._up_worker.finishedUp.connect(self._on_upright_done_seq)
+        self._up_worker.failedUp.connect(self._on_upright_failed)
         self._up_worker.start()
+
+    def _on_upright_failed(self, seq: int, err: str) -> None:
+        if seq != self._up_seq:
+            return
+        self.btn_upright.setEnabled(True)
+        self.diag_reason_lbl.setText(f"移轴扶正分析失败: {err}")
+
+    def _on_upright_done_seq(self, seq: int, up: UprightDiagnosis) -> None:
+        if seq != self._up_seq:
+            return
+        self._on_upright_done(up)
 
     def _on_upright_done(self, up: UprightDiagnosis) -> None:
         self.btn_upright.setEnabled(True)
@@ -809,6 +898,10 @@ class UndistortDialog(QDialog):
     def _start_auto_diagnosis(self) -> None:
         if self._frame_bgr is None:
             return
+        self._diag_seq += 1
+        seq = self._diag_seq
+        self._retire_worker(self._worker)
+
         self.btn_diag.setEnabled(False)
         cropped = self.chk_cropped_mode.isChecked()
         self.diag_type_lbl.setText("⏳ 正在联合推算裁剪画幅畸变与光心..." if cropped else "⏳ GeoCalib AI + Lensfun 正在联合标定镜头...")
@@ -816,13 +909,27 @@ class UndistortDialog(QDialog):
 
         fpath = self._files[0] if self._files else None
         self._worker = _DiagnosisWorker(
+            seq,
             self._frame_bgr, fpath, cropped,
             self._cx_norm if cropped else 0.5,
             self._cy_norm if cropped else 0.5,
             self._crop_focal_scale if cropped else self._focal_scale,
         )
-        self._worker.finishedDiag.connect(self._on_diagnosis_done)
+        self._worker.finishedDiag.connect(self._on_diagnosis_done_seq)
+        self._worker.failedDiag.connect(self._on_diagnosis_failed)
         self._worker.start()
+
+    def _on_diagnosis_failed(self, seq: int, err: str) -> None:
+        if seq != self._diag_seq:
+            return
+        self.btn_diag.setEnabled(True)
+        self.diag_type_lbl.setText("自动标定遇到异常")
+        self.diag_reason_lbl.setText(f"诊断异常: {err}")
+
+    def _on_diagnosis_done_seq(self, seq: int, diag: DistortionDiagnosis) -> None:
+        if seq != self._diag_seq:
+            return
+        self._on_diagnosis_done(diag)
 
     def _on_diagnosis_done(self, diag: DistortionDiagnosis) -> None:
         self.btn_diag.setEnabled(True)
@@ -924,6 +1031,7 @@ class UndistortDialog(QDialog):
             lf_k1=lf.k1 if lf is not None else 0.0,
             lf_k2=lf.k2 if lf is not None else 0.0,
             lensfun_name=lf.display_name if lf is not None else "",
+            lf_crop_ratio=lf.radius_scale if lf is not None else 1.0,
         )
 
     def _refresh_preview(self) -> None:

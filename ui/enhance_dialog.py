@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import List, Optional, Tuple
 
 import cv2
@@ -27,32 +28,49 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.enhance_ops import AI_MODELS, EnhanceParams, enhance_frame, is_realesrgan_available
+from core.enhance_ops import (
+    AI_MODELS,
+    EnhanceParams,
+    enhance_frame_with_engine,
+    is_realesrgan_available,
+)
 from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media, extract_video_frame, imread_unicode
 from .interactive_canvas import CompareCanvas
 
 
 class _AiPreviewWorker(QThread):
-    """后台在 Vulkan GPU 上运行真实 Real-ESRGAN AI 推理生成预览图，不卡 UI。"""
+    """后台运行与导出完全一致的超分引擎（自定义 ONNX / Real-ESRGAN Vulkan / Lanczos4）生成预览图。"""
 
-    done = Signal(object, str)  # proc_bgr, info_text
-    failed = Signal(str)
+    done = Signal(int, object, str)  # seq, proc_bgr, info_text
+    failed = Signal(int, str)
 
-    def __init__(self, src_bgr: np.ndarray, params: EnhanceParams) -> None:
+    def __init__(self, seq: int, src_bgr: np.ndarray, params: EnhanceParams) -> None:
         super().__init__()
+        self._seq = seq
         self._src = src_bgr.copy()
         self._params = params
+        self.cancel_event = threading.Event()
 
     def run(self) -> None:
         import time
 
         t0 = time.perf_counter()
         try:
-            out = enhance_frame(self._src, self._params, ensure_even_size=False)
+            out, engine_label = enhance_frame_with_engine(
+                self._src,
+                self._params,
+                ensure_even_size=False,
+                cancel_event=self.cancel_event,
+            )
+            if self.cancel_event.is_set():
+                return
             dt = time.perf_counter() - t0
-            self.done.emit(out, f"AI GPU 重建完成 ({dt:.2f}s · {out.shape[1]}×{out.shape[0]})")
+            self.done.emit(self._seq, out, f"{engine_label} 预览完成 ({dt:.2f}s · {out.shape[1]}×{out.shape[0]})")
+        except InterruptedError:
+            return
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if not self.cancel_event.is_set():
+                self.failed.emit(self._seq, str(exc))
 
 
 class EnhanceDialog(QDialog):
@@ -68,6 +86,8 @@ class EnhanceDialog(QDialog):
         self._frame_bgr: Optional[np.ndarray] = None
         self._preview_src: Optional[np.ndarray] = None
         self._worker: Optional[_AiPreviewWorker] = None
+        self._retired_workers: List[QThread] = []
+        self._preview_seq: int = 0
 
         self.result_tasks: List[Tuple[str, str, str, object, str]] = []
         self.run_immediately = False
@@ -75,6 +95,52 @@ class EnhanceDialog(QDialog):
         self._build_ui()
         if initial_files:
             self._load_files(initial_files)
+
+    def _retire_worker(self, worker: Optional[_AiPreviewWorker]) -> None:
+        if worker is None:
+            return
+        worker.cancel_event.set()
+        try:
+            worker.disconnect()
+        except Exception:
+            pass
+        if worker.isRunning():
+            if worker not in self._retired_workers:
+                self._retired_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._cleanup_retired(w))
+        else:
+            worker.deleteLater()
+
+    def _cleanup_retired(self, worker: QThread) -> None:
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+        worker.deleteLater()
+
+    def _shutdown_workers(self) -> None:
+        self._preview_seq += 1
+        workers: List[QThread] = []
+        for w in (self._worker, *self._retired_workers):
+            if w is not None and w not in workers:
+                workers.append(w)
+        self._worker = None
+        for w in workers:
+            if isinstance(w, _AiPreviewWorker):
+                w.cancel_event.set()
+            try:
+                w.disconnect()
+            except Exception:
+                pass
+            if w.isRunning():
+                w.wait(5000)
+        self._retired_workers.clear()
+
+    def done(self, result: int) -> None:
+        self._shutdown_workers()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_workers()
+        super().closeEvent(event)
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
@@ -245,6 +311,8 @@ class EnhanceDialog(QDialog):
         p, _ = QFileDialog.getOpenFileName(self, "选择本地 ONNX 模型", "", "ONNX 模型 (*.onnx)")
         if p:
             self.onnx_edit.setText(p)
+            if self._preview_src is not None:
+                self._run_ai_preview()
 
     def _on_model_changed(self) -> None:
         key = str(self.model_combo.currentData())
@@ -345,19 +413,27 @@ class EnhanceDialog(QDialog):
     def _run_ai_preview(self) -> None:
         if self._preview_src is None:
             return
-        if self._worker is not None and self._worker.isRunning():
-            return
+        self._preview_seq += 1
+        seq = self._preview_seq
+        self._retire_worker(self._worker)
         self.btn_ai_preview.setEnabled(False)
-        self.res_banner.setText("Vulkan GPU 正在运行 Real-ESRGAN 神经网络预览...")
         p_pv = self.build_params()
+        if p_pv.onnx_model_path:
+            self.res_banner.setText(f"正在使用自定义 ONNX 模型 ({Path(p_pv.onnx_model_path).name}) 运行预览...")
+        elif is_realesrgan_available():
+            self.res_banner.setText("正在运行 Real-ESRGAN Vulkan GPU 神经网络预览...")
+        else:
+            self.res_banner.setText("未检测到本地 Real-ESRGAN 引擎，正在使用 Lanczos4 兜底预览...")
         # 预览最高以 2x 返回给画布对比，速度飞快且细节全真
         p_pv.scale_factor = min(2.0, p_pv.scale_factor)
-        self._worker = _AiPreviewWorker(self._preview_src, p_pv)
+        self._worker = _AiPreviewWorker(seq, self._preview_src, p_pv)
         self._worker.done.connect(self._on_ai_preview_done)
         self._worker.failed.connect(self._on_ai_preview_fail)
         self._worker.start()
 
-    def _on_ai_preview_done(self, proc_bgr: np.ndarray, msg: str) -> None:
+    def _on_ai_preview_done(self, seq: int, proc_bgr: np.ndarray, msg: str) -> None:
+        if seq != self._preview_seq:
+            return
         self.btn_ai_preview.setEnabled(True)
         self.canvas.set_processed_image(proc_bgr)
         if self._frame_bgr is not None:
@@ -367,7 +443,9 @@ class EnhanceDialog(QDialog):
         else:
             self.res_banner.setText(f"✅ {msg}")
 
-    def _on_ai_preview_fail(self, err: str) -> None:
+    def _on_ai_preview_fail(self, seq: int, err: str) -> None:
+        if seq != self._preview_seq:
+            return
         self.btn_ai_preview.setEnabled(True)
         self.res_banner.setText(f"❌ AI 预览失败: {err}")
 

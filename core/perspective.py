@@ -22,7 +22,7 @@ import numpy as np
 class PerspectiveParams:
     """四点透视矫正配置参数。"""
 
-    # 四个角点，使用归一化坐标 (0~1) 或像素坐标；推荐在原图坐标系下存储像素坐标 [(x, y) * 4]
+    # 四个角点，在参考分辨率坐标系下的像素坐标 [(x, y) * 4]
     points: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]
     # 比例模式: "auto" | "edge" | "16:9" | "4:3" | "a4_h" | "a4_v" | "custom"
     aspect_mode: str = "auto"
@@ -32,6 +32,82 @@ class PerspectiveParams:
     enhance_mode: str = "none"
     # 视频要求偶数尺寸
     ensure_even_size: bool = False
+    # 标注角点时的参考素材尺寸 (ref_w, ref_h)；批处理不同分辨率素材时自动按比例映射四点，防止取错区域或越界
+    reference_size: Optional[Tuple[int, int]] = None
+    # 显式标记 points 是否为 [0, 1] 归一化坐标
+    normalized: bool = False
+
+
+# 单张透视输出最大像素预算（6400 万像素 ≈ 512 MiB LUT float32），防止恶意或误填 8192x8192 导致 OOM
+MAX_PERSPECTIVE_PIXELS = 64_000_000
+
+
+def validate_quad_points(pts: Sequence[Sequence[float]], min_area: float = 16.0) -> np.ndarray:
+    """校验四边形四个角点的合法性（有限数值、无重复点、非共线、有效面积），返回顺时针排序的 (4, 2) float32。"""
+    arr = np.asarray(pts, dtype=np.float64).reshape(4, 2)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("透视四角点包含非法非有限坐标（NaN/Inf），请重新选择角点")
+    # 检查重复点或近重合点
+    for i in range(4):
+        for j in range(i + 1, 4):
+            if float(np.linalg.norm(arr[i] - arr[j])) < 2.0:
+                raise ValueError("透视四角点存在重合或距离过近的角点，请重新调整 4 个角点")
+
+    ordered = order_quad_points(arr)
+    area = float(cv2.contourArea(ordered))
+    if area < min_area:
+        raise ValueError(f"透视四边形面积过小或四点近共线（面积={area:.1f} px²），请重新选择 4 个角点")
+
+    # 检查任意连续三点是否近共线
+    for i in range(4):
+        p0 = ordered[i]
+        p1 = ordered[(i + 1) % 4]
+        p2 = ordered[(i + 2) % 4]
+        v1 = p1 - p0
+        v2 = p2 - p1
+        n1 = float(np.linalg.norm(v1))
+        n2 = float(np.linalg.norm(v2))
+        if n1 < 1e-6 or n2 < 1e-6:
+            raise ValueError("透视四边形存在零长度边，请重新选择角点")
+        sin_a = abs(float(v1[0] * v2[1] - v1[1] * v2[0])) / (n1 * n2)
+        if sin_a < 0.03:
+            raise ValueError("透视四角点存在近似共线的角，无法构造稳健单应矩阵，请重新选择角点")
+    return ordered
+
+
+def resolve_points_for_shape(params: PerspectiveParams, src_shape: Tuple[int, int]) -> np.ndarray:
+    """将 PerspectiveParams.points 安全映射到目标素材 (h, w) 坐标系并校验合法性。"""
+    img_h, img_w = int(src_shape[0]), int(src_shape[1])
+    raw = np.asarray(params.points, dtype=np.float64).reshape(4, 2)
+    if not np.all(np.isfinite(raw)):
+        raise ValueError("透视四角点包含非法非有限坐标（NaN/Inf），请重新选择角点")
+
+    # 支持显式 normalized=True 或全在 [0, 1] 区间且无 reference_size 的归一化坐标
+    is_norm = bool(params.normalized) or (
+        params.reference_size is None
+        and img_w >= 16
+        and img_h >= 16
+        and float(np.min(raw)) >= 0.0
+        and float(np.max(raw)) <= 1.0
+    )
+    if is_norm:
+        raw = raw.copy()
+        raw[:, 0] *= float(img_w)
+        raw[:, 1] *= float(img_h)
+    elif params.reference_size is not None:
+        ref_w, ref_h = int(params.reference_size[0]), int(params.reference_size[1])
+        if ref_w > 0 and ref_h > 0 and (ref_w != img_w or ref_h != img_h):
+            sx = float(img_w) / float(ref_w)
+            sy = float(img_h) / float(ref_h)
+            raw = raw.copy()
+            raw[:, 0] *= sx
+            raw[:, 1] *= sy
+
+    if img_w > 1 and img_h > 1:
+        raw = raw.copy()
+        raw[:, 0] = np.clip(raw[:, 0], 0.0, float(img_w - 1))
+        raw[:, 1] = np.clip(raw[:, 1], 0.0, float(img_h - 1))
+    return validate_quad_points(raw)
 
 
 def order_quad_points(pts: Sequence[Sequence[float]]) -> np.ndarray:
@@ -157,6 +233,11 @@ def compute_output_size(
 
     out_w = max(64, out_w)
     out_h = max(64, out_h)
+    if out_w * out_h > MAX_PERSPECTIVE_PIXELS:
+        raise ValueError(
+            f"透视输出尺寸 {out_w}×{out_h}（{out_w * out_h / 1e6:.1f} MP）超出内存安全上限"
+            f"（{MAX_PERSPECTIVE_PIXELS / 1e6:.0f} MP），请调小自定义分辨率。"
+        )
     if ensure_even:
         out_w = out_w - (out_w % 2)
         out_h = out_h - (out_h % 2)
@@ -232,9 +313,13 @@ def detect_quad_auto(img_bgr: np.ndarray) -> Tuple[np.ndarray, bool]:
 
 
 def enhance_board_image(img_bgr: np.ndarray, mode: str) -> np.ndarray:
-    """对拍平后的黑板/白板/PPT 画面进行专项画质增强。"""
+    """对拍平后的黑板/白板/PPT 画面进行专项画质增强（支持 3 通道 BGR 与 4 通道 BGRA）。"""
     if not mode or mode == "none":
         return img_bgr
+
+    if img_bgr.ndim == 3 and img_bgr.shape[2] == 4:
+        enhanced_bgr = enhance_board_image(img_bgr[:, :, :3], mode)
+        return np.dstack([enhanced_bgr, img_bgr[:, :, 3]])
 
     if mode == "blackboard":
         # 黑板增强：LAB 空间 CLAHE 抑制灯光反光并提升粉笔字对比度 + 轻度 USM 锐化
@@ -279,7 +364,7 @@ def build_perspective_maps(
     params: PerspectiveParams,
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int]]:
     """预计算四点透视矫正的 (map_x, map_y) 查找表与输出尺寸，便于视频逐帧零开销 GPU remap。"""
-    ordered = order_quad_points(params.points)
+    ordered = resolve_points_for_shape(params, src_shape)
     out_w, out_h = compute_output_size(
         ordered,
         src_shape,
@@ -312,7 +397,7 @@ def warp_perspective_image(
     use_opencl: bool = True,
 ) -> np.ndarray:
     """对单张图像执行四点透视拉平与可选画质增强。"""
-    ordered = order_quad_points(params.points)
+    ordered = resolve_points_for_shape(params, img_bgr.shape[:2])
     out_w, out_h = compute_output_size(
         ordered,
         img_bgr.shape[:2],

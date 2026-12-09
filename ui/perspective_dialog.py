@@ -324,6 +324,10 @@ class PerspectiveDialog(QDialog):
     def _current_params(self) -> PerspectiveParams:
         pts = order_quad_points(self.canvas.get_points())
         pts_tuple = tuple((float(p[0]), float(p[1])) for p in pts)
+        ref_sz: Optional[Tuple[int, int]] = None
+        if self._frame_bgr is not None:
+            ref_h, ref_w = self._frame_bgr.shape[:2]
+            ref_sz = (int(ref_w), int(ref_h))
         return PerspectiveParams(
             points=pts_tuple,  # type: ignore[arg-type]
             aspect_mode=str(self.aspect_combo.currentData()),
@@ -331,6 +335,7 @@ class PerspectiveDialog(QDialog):
             custom_height=int(self.spin_h.value()),
             enhance_mode=str(self.enhance_combo.currentData()),
             ensure_even_size=(self._media_type == "video"),
+            reference_size=ref_sz,
         )
 
     def _update_warped_preview(self) -> None:
@@ -385,16 +390,42 @@ class PerspectiveDialog(QDialog):
             ensure_even=params.ensure_even_size,
         )
 
+        from core.media_info import probe_media
+        from core.perspective import resolve_points_for_shape
+
+        ref_h, ref_w = self._frame_bgr.shape[:2]
         self.result_tasks = []
         for fpath in self._files:
+            # 对同批中不同分辨率素材（如 4K 与 1080p）按各自实际分辨率缩放四点并计算精确输出尺寸
+            f_info = probe_media(fpath)
+            tw = f_info.width if f_info.width > 0 else ref_w
+            th = f_info.height if f_info.height > 0 else ref_h
+            mapped_pts = resolve_points_for_shape(params, (th, tw))
+            file_params = PerspectiveParams(
+                points=tuple((float(p[0]), float(p[1])) for p in mapped_pts),  # type: ignore[arg-type]
+                aspect_mode=params.aspect_mode,
+                custom_width=params.custom_width,
+                custom_height=params.custom_height,
+                enhance_mode=params.enhance_mode,
+                ensure_even_size=params.ensure_even_size,
+                reference_size=(tw, th),
+            )
+            f_out_w, f_out_h = compute_output_size(
+                mapped_pts,
+                (th, tw),
+                aspect_mode=file_params.aspect_mode,
+                custom_width=file_params.custom_width,
+                custom_height=file_params.custom_height,
+                ensure_even=file_params.ensure_even_size,
+            )
             if self._media_type == "image":
                 opt = ImageProcessOptions(
                     output_format=fmt,
                     quality=int(self.quality_spin.value()),
                     enable_perspective=True,
-                    perspective=params,
+                    perspective=file_params,
                 )
-                summary = f"{fmt.upper()} · {out_w}×{out_h} · {enh_text}"
+                summary = f"{fmt.upper()} · {f_out_w}×{f_out_h} · {enh_text}"
                 label = "📐 图片四点拍平"
             else:
                 opt = VideoProcessOptions(
@@ -403,9 +434,9 @@ class PerspectiveDialog(QDialog):
                     video_codec="h264",
                     quality_crf=int(self.quality_spin.value()),
                     enable_perspective=True,
-                    perspective=params,
+                    perspective=file_params,
                 )
-                summary = f"{fmt.upper()} · {out_w}×{out_h} · {enh_text}"
+                summary = f"{fmt.upper()} · {f_out_w}×{f_out_h} · {enh_text}"
                 label = "📐 视频四点拍平"
             self.result_tasks.append((fpath, label, summary, opt, "_平面矫正"))
 

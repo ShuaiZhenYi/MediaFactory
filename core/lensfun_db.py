@@ -10,6 +10,7 @@ import glob
 import math
 import os
 import re
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,10 +73,29 @@ class LensfunProfile:
     c: float = 0.0
     k1: float = 0.0
     k2: float = 0.0
+    camera_crop_factor: float = 0.0
+    camera_crop_known: bool = False
+
+    @property
+    def effective_camera_crop(self) -> float:
+        if self.camera_crop_factor > 0.1:
+            return float(self.camera_crop_factor)
+        return float(max(0.5, self.crop_factor))
+
+    @property
+    def radius_scale(self) -> float:
+        """图像半短边半径到镜头标定像场半短边半径的换算系数 (lens_crop / camera_crop)。
+
+        例如全画幅标定镜头 (crop=1.0) 安装在 APS-C 机身 (crop=1.5) 上时，
+        图像边缘仅对应全画幅标定半径的 1.0 / 1.5 = 0.6667。
+        """
+        lc = float(self.crop_factor) if self.crop_factor > 0.1 else 1.0
+        cc = self.effective_camera_crop
+        return float(max(0.15, min(4.0, lc / cc)))
 
     @property
     def equiv_35mm(self) -> float:
-        return round(self.focal_mm * max(0.5, self.crop_factor), 1)
+        return round(self.focal_mm * self.effective_camera_crop, 1)
 
     @property
     def estimated_focal_scale(self) -> float:
@@ -86,8 +106,8 @@ class LensfunProfile:
         return float(max(0.35, min(3.5, f35 / 36.0)))
 
     def eval_radius_ratio(self, r_half_short: np.ndarray) -> np.ndarray:
-        """按 Lensfun 官方公式计算 r_src / r_dst（r 以图像半短边 min(W,H)/2 归一化）。"""
-        r = r_half_short
+        """按 Lensfun 官方公式计算 r_src / r_dst（自动计入机身与标定裁切系数换算）。"""
+        r = r_half_short * self.radius_scale
         if self.model == "ptlens":
             return self.a * (r ** 3) + self.b * (r ** 2) + self.c * r + (1.0 - self.a - self.b - self.c)
         if self.model == "poly3":
@@ -114,66 +134,79 @@ class LensfunDatabase:
         self.cameras: Dict[str, float] = {}  # lower model -> crop_factor
         self.lenses: List[LensfunLensEntry] = []
         self._loaded = False
+        self._lock = threading.Lock()
+        self.last_error: str = ""
 
     def ensure_loaded(self) -> None:
         if self._loaded:
             return
-        self._loaded = True
-        if not self.db_dir.exists():
-            return
+        with self._lock:
+            if self._loaded:
+                return
+            if not self.db_dir.exists():
+                self.last_error = f"Lensfun 数据库目录不存在: {self.db_dir}"
+                return
 
-        xml_files = sorted(glob.glob(str(self.db_dir / "*.xml")))
-        for fp in xml_files:
-            try:
-                root = ET.parse(fp).getroot()
-            except Exception:
-                continue
-
-            for cam in root.findall("camera"):
-                maker = (cam.findtext("maker") or "").strip()
-                model = (cam.findtext("model") or "").strip()
+            cams_local: Dict[str, float] = {}
+            lenses_local: List[LensfunLensEntry] = []
+            xml_files = sorted(glob.glob(str(self.db_dir / "*.xml")))
+            for fp in xml_files:
                 try:
-                    cf = float(cam.findtext("cropfactor") or "1.0")
-                except ValueError:
-                    cf = 1.0
-                if model:
-                    self.cameras[model.lower()] = cf
-                    if maker:
-                        self.cameras[f"{maker} {model}".lower()] = cf
-
-            for lens_el in root.findall("lens"):
-                cal = lens_el.find("calibration")
-                if cal is None:
+                    root = ET.parse(fp).getroot()
+                except Exception as exc:
+                    self.last_error = f"解析 {Path(fp).name} 失败: {exc}"
                     continue
-                pts: List[LensfunDistortionPoint] = []
-                for dist in cal.findall("distortion"):
-                    m = (dist.attrib.get("model") or "").strip().lower()
-                    if m not in ("ptlens", "poly3", "poly5"):
-                        continue
+
+                for cam in root.findall("camera"):
+                    maker = (cam.findtext("maker") or "").strip()
+                    model = (cam.findtext("model") or "").strip()
                     try:
-                        fl = float(dist.attrib.get("focal", "0"))
-                        a = float(dist.attrib.get("a", "0"))
-                        b = float(dist.attrib.get("b", "0"))
-                        c = float(dist.attrib.get("c", "0"))
-                        k1 = float(dist.attrib.get("k1", "0"))
-                        k2 = float(dist.attrib.get("k2", "0"))
+                        cf = float(cam.findtext("cropfactor") or "1.0")
                     except ValueError:
-                        continue
-                    if fl <= 0:
-                        continue
-                    pts.append(LensfunDistortionPoint(fl, m, a, b, c, k1, k2))
+                        cf = 1.0
+                    if model:
+                        cams_local[model.lower()] = cf
+                        if maker:
+                            cams_local[f"{maker} {model}".lower()] = cf
 
-                if not pts:
-                    continue
-                pts.sort(key=lambda p: p.focal_mm)
-                maker = (lens_el.findtext("maker") or "").strip()
-                model = (lens_el.findtext("model") or "").strip()
-                mount = (lens_el.findtext("mount") or "").strip()
-                try:
-                    cf = float(lens_el.findtext("cropfactor") or "1.0")
-                except ValueError:
-                    cf = 1.0
-                self.lenses.append(LensfunLensEntry(maker, model, mount, cf, pts))
+                for lens_el in root.findall("lens"):
+                    cal = lens_el.find("calibration")
+                    if cal is None:
+                        continue
+                    pts: List[LensfunDistortionPoint] = []
+                    for dist in cal.findall("distortion"):
+                        m = (dist.attrib.get("model") or "").strip().lower()
+                        if m not in ("ptlens", "poly3", "poly5"):
+                            continue
+                        try:
+                            fl = float(dist.attrib.get("focal", "0"))
+                            a = float(dist.attrib.get("a", "0"))
+                            b = float(dist.attrib.get("b", "0"))
+                            c = float(dist.attrib.get("c", "0"))
+                            k1 = float(dist.attrib.get("k1", "0"))
+                            k2 = float(dist.attrib.get("k2", "0"))
+                        except ValueError:
+                            continue
+                        if fl <= 0:
+                            continue
+                        pts.append(LensfunDistortionPoint(fl, m, a, b, c, k1, k2))
+
+                    if not pts:
+                        continue
+                    pts.sort(key=lambda p: p.focal_mm)
+                    maker = (lens_el.findtext("maker") or "").strip()
+                    model = (lens_el.findtext("model") or "").strip()
+                    mount = (lens_el.findtext("mount") or "").strip()
+                    try:
+                        cf = float(lens_el.findtext("cropfactor") or "1.0")
+                    except ValueError:
+                        cf = 1.0
+                    lenses_local.append(LensfunLensEntry(maker, model, mount, cf, pts))
+
+            # 全部解析完毕后再一次性原子发布，彻底杜绝并发冷启动读到空表或半张表
+            self.cameras = cams_local
+            self.lenses = lenses_local
+            self._loaded = True
 
     def count(self) -> Tuple[int, int]:
         self.ensure_loaded()
@@ -254,6 +287,47 @@ class LensfunDatabase:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [e for _, e in scored[:limit]]
 
+    def lookup_camera_crop_factor(self, exif: Optional[ExifLensInfo]) -> Optional[float]:
+        """根据 EXIF 机身型号查询 Lensfun 相机裁切系数，未收录时再用 35mm 等效焦距反推。"""
+        if exif is None:
+            return None
+        self.ensure_loaded()
+
+        maker = (exif.camera_make or "").strip().lower()
+        model = (exif.camera_model or "").strip().lower()
+        if model:
+            for key in (f"{maker} {model}".strip(), model):
+                if key in self.cameras:
+                    return float(self.cameras[key])
+
+            model_tokens = set(_norm_tokens(model))
+            full_tokens = set(_norm_tokens(f"{maker} {model}"))
+            if model_tokens:
+                best_cf: Optional[float] = None
+                best_sc = 0.0
+                for cam_key, cf in self.cameras.items():
+                    ct = set(_norm_tokens(cam_key))
+                    if not ct or not model_tokens.issubset(ct):
+                        continue
+                    sc = len(full_tokens & ct) / float(max(1, len(ct)))
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_cf = float(cf)
+                if best_cf is not None and best_sc >= 0.55:
+                    return best_cf
+
+        # 若相机库未收录但 EXIF 同时给出物理焦距与 35mm 等效焦距，直接反推真实机身裁切系数
+        if (
+            exif.focal_length_mm is not None
+            and exif.focal_length_35mm is not None
+            and exif.focal_length_mm > 0.5
+            and exif.focal_length_35mm > 1.0
+        ):
+            ratio = float(exif.focal_length_35mm) / float(exif.focal_length_mm)
+            if 0.5 <= ratio <= 12.0:
+                return round(ratio, 3)
+        return None
+
     def match_exif(self, exif: Optional[ExifLensInfo]) -> Optional[LensfunProfile]:
         """根据图片 EXIF 信息自动匹配实验室实测镜头配置。"""
         if exif is None:
@@ -307,14 +381,26 @@ class LensfunDatabase:
 
         if best_entry is None or best_score < 0.62:
             return None
-        return self.interpolate_profile(best_entry, focal)
+        prof = self.interpolate_profile(best_entry, focal)
+        cam_cf = self.lookup_camera_crop_factor(exif)
+        if cam_cf is not None and cam_cf > 0.1:
+            prof.camera_crop_factor = cam_cf
+            prof.camera_crop_known = True
+        elif not exif.lens_model and exif.camera_model:
+            # 固定镜头设备按机身型号命中镜头条目时，机身裁切系数即条目自身 crop_factor
+            prof.camera_crop_factor = prof.crop_factor
+            prof.camera_crop_known = True
+        return prof
 
 
 _GLOBAL_DB: Optional[LensfunDatabase] = None
+_GLOBAL_DB_LOCK = threading.Lock()
 
 
 def get_lensfun_db() -> LensfunDatabase:
     global _GLOBAL_DB
     if _GLOBAL_DB is None:
-        _GLOBAL_DB = LensfunDatabase()
+        with _GLOBAL_DB_LOCK:
+            if _GLOBAL_DB is None:
+                _GLOBAL_DB = LensfunDatabase()
     return _GLOBAL_DB

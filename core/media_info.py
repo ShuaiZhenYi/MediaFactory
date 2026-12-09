@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PIL import ExifTags, Image, ImageOps
 
+from .atomic_io import cleanup_temp_file, make_staging_path, publish_staged_file
 from .hardware import CREATE_NO_WINDOW, detect_hardware
 
 IMAGE_EXTS = {
@@ -57,8 +58,20 @@ class MediaInfo:
     frame_count: int = 0
     duration_sec: float = 0.0
     has_audio: bool = False
+    audio_probed: bool = False
     video_codec: str = ""
     exif: Optional[ExifLensInfo] = None
+    has_alpha: bool = False
+    bit_depth: int = 8
+    pix_fmt: str = ""
+    color_space: str = ""
+    color_primaries: str = ""
+    color_trc: str = ""
+    is_10bit: bool = False
+    is_hdr: bool = False
+    avg_fps: float = 0.0
+    r_fps: float = 0.0
+    is_vfr: bool = False
 
     @property
     def resolution_text(self) -> str:
@@ -137,12 +150,39 @@ def extract_exif_lens_info(path: str) -> ExifLensInfo:
     return info
 
 
-def imread_unicode(path: str, apply_exif_orientation: bool = True) -> np.ndarray:
-    """支持 Windows 中文/特殊字符路径读取图像为 OpenCV BGR uint8 数组，并自动纠正 EXIF 旋转。"""
+def imread_unicode(
+    path: str,
+    apply_exif_orientation: bool = True,
+    preserve_alpha: bool = False,
+    preserve_bitdepth: bool = False,
+) -> np.ndarray:
+    """支持 Windows 中文/特殊字符路径读取图像（可选保留 Alpha 透明通道与 16-bit 色深），并自动纠正 EXIF 旋转。"""
+    if preserve_bitdepth:
+        try:
+            raw_bytes = np.fromfile(path, dtype=np.uint8)
+            raw_img = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
+            if raw_img is not None and raw_img.dtype == np.uint16:
+                if raw_img.ndim == 2:
+                    return raw_img
+                if not preserve_alpha and raw_img.ndim == 3 and raw_img.shape[2] == 4:
+                    return raw_img[:, :, :3]
+                return raw_img
+        except Exception:
+            pass
+
     if apply_exif_orientation:
         try:
             with Image.open(path) as pil_img:
+                has_trans = (
+                    pil_img.mode in ("RGBA", "LA", "PA")
+                    or ("transparency" in pil_img.info and pil_img.mode in ("P", "L", "RGB"))
+                )
                 pil_img = ImageOps.exif_transpose(pil_img)
+                if preserve_alpha and has_trans:
+                    if pil_img.mode != "RGBA":
+                        pil_img = pil_img.convert("RGBA")
+                    arr = np.array(pil_img)
+                    return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGRA)
                 if pil_img.mode == "RGBA":
                     arr = np.array(pil_img)
                     return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
@@ -154,43 +194,88 @@ def imread_unicode(path: str, apply_exif_orientation: bool = True) -> np.ndarray
             pass
 
     data = np.fromfile(path, dtype=np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    flag = cv2.IMREAD_UNCHANGED if preserve_alpha else cv2.IMREAD_COLOR
+    img = cv2.imdecode(data, flag)
     if img is None:
         raise ValueError(f"无法读取图像文件: {path}")
+    if preserve_alpha:
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif img.ndim == 3 and img.shape[2] == 4:
+            return img
     return img
 
 
+def _flatten_bgra_to_bgr(img_bgra: np.ndarray, bg_color: Tuple[int, int, int] = (255, 255, 255)) -> np.ndarray:
+    """将 4 通道 BGRA 安全合成为 3 通道 BGR（用于 JPG/BMP 等不支持透明通道的格式）。"""
+    alpha = img_bgra[:, :, 3:4].astype(np.float32) / 255.0
+    bgr = img_bgra[:, :, :3].astype(np.float32)
+    bg = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
+    out = bgr * alpha + bg * (1.0 - alpha)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def imwrite_unicode(path: str, img_bgr: np.ndarray, quality: int = 92) -> None:
-    """支持 Windows 中文路径与多格式高质量保存图像。"""
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    ext = Path(path).suffix.lower()
+    """支持 Windows 中文路径、Alpha 透明通道、16-bit 色深保留与原子落盘的图像保存函数。"""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ext = dst.suffix.lower() or ".png"
+    has_alpha = img_bgr.ndim == 3 and img_bgr.shape[2] == 4
+    is_u16 = img_bgr.dtype == np.uint16
+    tmp_path = make_staging_path(dst)
 
-    if ext in (".ico", ".tif", ".tiff"):
-        pil_img = Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
-        if ext == ".ico":
-            pil_img.save(path, format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (32, 32)])
-        else:
-            pil_img.save(path)
-        return
+    try:
+        # 16-bit PNG / TIFF 原生通过 OpenCV 无损写出 16-bit 位深
+        if is_u16 and ext in (".png", ".tif", ".tiff"):
+            ok, buf = cv2.imencode(ext, img_bgr)
+            if not ok:
+                raise IOError(f"16-bit 图像编码失败: {path}")
+            buf.tofile(str(tmp_path))
+            publish_staged_file(tmp_path, dst)
+            return
 
-    params = []
-    if ext in (".jpg", ".jpeg"):
-        params = [cv2.IMWRITE_JPEG_QUALITY, int(max(10, min(100, quality)))]
-    elif ext == ".webp":
-        params = [cv2.IMWRITE_WEBP_QUALITY, int(max(10, min(100, quality)))]
-    elif ext == ".png":
-        # PNG 压缩级别 0-9，quality 越低压缩率略高，默认 3 兼顾速度与体积
-        comp = 3 if quality >= 80 else 6
-        params = [cv2.IMWRITE_PNG_COMPRESSION, comp]
+        work_img = (img_bgr >> 8).astype(np.uint8) if is_u16 else img_bgr
+        if work_img.ndim == 2:
+            work_img = cv2.cvtColor(work_img, cv2.COLOR_GRAY2BGR)
+            has_alpha = False
 
-    ok, buf = cv2.imencode(ext if ext else ".png", img_bgr, params)
-    if not ok:
-        raise IOError(f"图像编码失败: {path}")
-    buf.tofile(path)
+        if ext in (".ico", ".tif", ".tiff"):
+            if has_alpha:
+                pil_img = Image.fromarray(cv2.cvtColor(work_img, cv2.COLOR_BGRA2RGBA))
+            else:
+                pil_img = Image.fromarray(cv2.cvtColor(work_img, cv2.COLOR_BGR2RGB))
+            if ext == ".ico":
+                pil_img.save(str(tmp_path), format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (32, 32)])
+            else:
+                pil_img.save(str(tmp_path))
+            publish_staged_file(tmp_path, dst)
+            return
+
+        save_img = work_img
+        if has_alpha and ext not in (".png", ".webp"):
+            save_img = _flatten_bgra_to_bgr(work_img)
+
+        params = []
+        if ext in (".jpg", ".jpeg"):
+            params = [cv2.IMWRITE_JPEG_QUALITY, int(max(10, min(100, quality)))]
+        elif ext == ".webp":
+            params = [cv2.IMWRITE_WEBP_QUALITY, int(max(10, min(100, quality)))]
+        elif ext == ".png":
+            comp = 3 if quality >= 80 else 6
+            params = [cv2.IMWRITE_PNG_COMPRESSION, comp]
+
+        ok, buf = cv2.imencode(ext, save_img, params)
+        if not ok:
+            raise IOError(f"图像编码失败: {path}")
+        buf.tofile(str(tmp_path))
+        publish_staged_file(tmp_path, dst)
+    except BaseException:
+        cleanup_temp_file(tmp_path)
+        raise
 
 
 def extract_video_frame(path: str, position_ratio: float = 0.15) -> Tuple[np.ndarray, float]:
-    """从视频中按比例抽取一帧（BGR）用于交互预览与智能分析，返回 (frame, timestamp_sec)。"""
+    """从视频中按比例抽取一帧（BGR）用于交互预览与智能分析，返回 (frame, actual_timestamp_sec)。"""
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
         raise ValueError(f"无法打开视频文件: {path}")
@@ -198,15 +283,17 @@ def extract_video_frame(path: str, position_ratio: float = 0.15) -> Tuple[np.nda
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
         target_idx = int(max(0, min(max(0, total - 1), total * position_ratio)))
+        actual_idx = target_idx
         if target_idx > 0:
             cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
         ok, frame = cap.read()
         if not ok or frame is None:
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             ok, frame = cap.read()
+            actual_idx = 0
         if not ok or frame is None:
             raise ValueError(f"无法读取视频帧: {path}")
-        ts = target_idx / fps if fps > 0 else 0.0
+        ts = actual_idx / fps if fps > 0 else 0.0
         return frame, ts
     finally:
         cap.release()
@@ -222,12 +309,17 @@ def probe_media(path: str) -> MediaInfo:
     if mtype == "image":
         try:
             with Image.open(path) as img:
+                info.has_alpha = (
+                    img.mode in ("RGBA", "LA", "PA")
+                    or ("transparency" in img.info and img.mode in ("P", "L", "RGB"))
+                )
                 img_t = ImageOps.exif_transpose(img)
                 info.width, info.height = img_t.size
         except Exception:
             try:
-                arr = imread_unicode(path, apply_exif_orientation=False)
+                arr = imread_unicode(path, apply_exif_orientation=False, preserve_alpha=True)
                 info.height, info.width = arr.shape[:2]
+                info.has_alpha = arr.ndim == 3 and arr.shape[2] == 4
             except Exception:
                 pass
         info.exif = extract_exif_lens_info(path)
@@ -242,9 +334,32 @@ def probe_media(path: str) -> MediaInfo:
             info.frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             if info.fps > 0 and info.frame_count > 0:
                 info.duration_sec = info.frame_count / info.fps
+            # 抽样检查前若干帧时间戳步长，精准识别容器头未标明的 VFR 变帧率视频
+            try:
+                if info.frame_count >= 12 and info.fps > 1.0:
+                    dts = []
+                    prev_ms = None
+                    sample_n = min(40, info.frame_count)
+                    for _ in range(sample_n):
+                        ok_s, _ = cap.read()
+                        if not ok_s:
+                            break
+                        cur_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+                        if prev_ms is not None and cur_ms > prev_ms:
+                            dts.append(cur_ms - prev_ms)
+                        prev_ms = cur_ms
+                    if len(dts) >= 6:
+                        arr_dt = np.asarray(dts, dtype=np.float64)
+                        med_dt = float(np.median(arr_dt))
+                        if med_dt > 1.0:
+                            rel_spread = float(np.max(np.abs(arr_dt - med_dt)) / med_dt)
+                            if rel_spread > 0.22:
+                                info.is_vfr = True
+            except Exception:
+                pass
             cap.release()
 
-        # 用 ffmpeg -i 补充音轨检测、视频编码与精准时长
+        # 用 ffmpeg -i 补充音轨检测、视频编码、HDR 色彩元数据、真实 FPS/TBR 与精准时长
         ff = detect_hardware().ffmpeg_path
         if ff:
             try:
@@ -260,15 +375,66 @@ def probe_media(path: str) -> MediaInfo:
                 )
                 stderr = res.stderr
                 info.has_audio = "Audio:" in stderr
+                info.audio_probed = ("Input #" in stderr) or ("Stream #" in stderr)
                 m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
                 if m_dur:
                     h, m, s = int(m_dur.group(1)), int(m_dur.group(2)), float(m_dur.group(3))
                     info.duration_sec = h * 3600 + m * 60 + s
                     if info.fps > 0 and info.frame_count <= 0:
                         info.frame_count = int(info.duration_sec * info.fps)
-                m_codec = re.search(r"Video:\s*([a-zA-Z0-9_]+)", stderr)
-                if m_codec:
-                    info.video_codec = m_codec.group(1)
+
+                v_line = ""
+                for ln in stderr.splitlines():
+                    if "Stream #" in ln and "Video:" in ln:
+                        v_line = ln
+                        break
+                if v_line:
+                    m_codec = re.search(r"Video:\s*([a-zA-Z0-9_]+)", v_line)
+                    if m_codec:
+                        info.video_codec = m_codec.group(1)
+
+                    # 解析像素格式与括号内色彩标签，如 yuv420p10le(tv, bt2020nc/bt2020/smpte2084)
+                    m_pix = re.search(
+                        r"Video:\s*[^,]+,\s*([a-z0-9_]+)(?:\(([^)]*)\))?",
+                        v_line,
+                    )
+                    if m_pix:
+                        info.pix_fmt = m_pix.group(1).strip().lower()
+                        color_meta = (m_pix.group(2) or "").lower()
+                        if any(tok in info.pix_fmt for tok in ("10le", "10be", "p010", "12le", "12be", "16le", "16be")):
+                            info.is_10bit = True
+                        m_triple = re.search(r"([a-z0-9_-]+)/([a-z0-9_-]+)/([a-z0-9_-]+)", color_meta)
+                        if m_triple:
+                            info.color_space = m_triple.group(1)
+                            info.color_primaries = m_triple.group(2)
+                            info.color_trc = m_triple.group(3)
+                        elif "bt709" in color_meta:
+                            info.color_space = "bt709"
+                            info.color_primaries = "bt709"
+                            info.color_trc = "bt709"
+                        if (
+                            info.color_trc in ("smpte2084", "arib-std-b67")
+                            or "bt2020" in info.color_primaries
+                            or "smpte2084" in color_meta
+                            or "arib-std-b67" in color_meta
+                        ):
+                            info.is_hdr = True
+
+                    # 解析 avg_fps 与 tbr 检测 VFR
+                    m_fps = re.search(r"([\d.]+)\s*fps", v_line)
+                    m_tbr = re.search(r"([\d.]+)\s*tbr", v_line)
+                    if m_fps:
+                        info.avg_fps = float(m_fps.group(1))
+                        if info.fps <= 0:
+                            info.fps = info.avg_fps
+                    if m_tbr:
+                        info.r_fps = float(m_tbr.group(1))
+                        if info.fps <= 0:
+                            info.fps = info.r_fps
+                    if info.avg_fps > 0 and info.r_fps > 0:
+                        rel_diff = abs(info.avg_fps - info.r_fps) / max(info.avg_fps, info.r_fps)
+                        if rel_diff > 0.03:
+                            info.is_vfr = True
             except Exception:
                 pass
         return info
