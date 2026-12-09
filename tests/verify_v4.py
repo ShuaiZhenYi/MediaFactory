@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.enhance_ops import EnhanceParams, enhance_frame_with_engine, is_realesrgan_available
+from core.enhance_ops import (
+    DEFAULT_VIDEO_MODEL,
+    EnhanceParams,
+    enhance_frame_with_engine,
+    is_superres_model_available,
+)
 from core.undistort import UndistortParams, auto_estimate_distortion, undistort_image
 from tests.verify_core import apply_forward_lens_distortion
 
@@ -37,12 +42,12 @@ def make_noisy_text_image(w: int = 640, h: int = 384) -> np.ndarray:
 def main() -> int:
     print("=== 1. AI 画质与超分增强输出契约校验 ===")
     noisy = make_noisy_text_image()
-    p = EnhanceParams(model_name="realesrgan-x4plus", scale_factor=2.0, ai_blend=0.95)
+    p = EnhanceParams(model_name=DEFAULT_VIDEO_MODEL, scale_factor=2.0, ai_blend=0.95)
     enh_img, eng = enhance_frame_with_engine(noisy, p, use_opencl=False)
     assert enh_img.shape == (noisy.shape[0] * 2, noisy.shape[1] * 2, 3), f"输出尺寸错误: {enh_img.shape}"
     print(f"[增强完成] 引擎={eng}, 输出={enh_img.shape[1]}×{enh_img.shape[0]}")
-    if is_realesrgan_available():
-        assert "Real-ESRGAN" in eng
+    if is_superres_model_available(DEFAULT_VIDEO_MODEL):
+        assert "ONNX" in eng
 
     print("\n=== 2. 已裁剪画幅（右半边）非对称光心去畸变实测 ===")
     big_clean = np.full((960, 1600, 3), (230, 232, 235), dtype=np.uint8)

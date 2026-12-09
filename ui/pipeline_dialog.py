@@ -374,14 +374,16 @@ class PipelineDialog(QDialog):
                         fresh.options.auto_detect_undistort = getattr(s.options, "auto_detect_undistort", True)
                     s = fresh
             elif s.kind == "enhance" and isinstance(s.options, EnhanceParams):
-                if self._media_type == "image" and s.options.model_name == "realesr-animevideov3":
-                    s.options.model_name = "realesrgan-x4plus"
+                from core.enhance_ops import DEFAULT_PHOTO_MODEL, DEFAULT_VIDEO_MODEL
+
+                if self._media_type == "image" and s.options.model_name in (DEFAULT_VIDEO_MODEL, "span-x2-fast"):
+                    s.options.model_name = DEFAULT_PHOTO_MODEL
                     s.options.output_format = "png"
-                    s.summary = f"Real-ESRGAN GPU AI · {s.options.scale_factor:g}x (realesrgan-x4plus)"
-                elif self._media_type == "video" and s.options.model_name == "realesrgan-x4plus":
-                    s.options.model_name = "realesr-animevideov3"
+                    s.summary = f"新一代 ONNX AI · {s.options.scale_factor:g}x ({DEFAULT_PHOTO_MODEL})"
+                elif self._media_type == "video" and s.options.model_name in (DEFAULT_PHOTO_MODEL, "purephoto-realplksr", "realwebphoto-v4-dat2"):
+                    s.options.model_name = DEFAULT_VIDEO_MODEL
                     s.options.output_format = "mp4"
-                    s.summary = f"Real-ESRGAN GPU AI · {s.options.scale_factor:g}x (realesr-animevideov3)"
+                    s.summary = f"新一代 ONNX AI · {s.options.scale_factor:g}x ({DEFAULT_VIDEO_MODEL})"
             adapted.append(s)
         if adapted:
             self._steps = adapted

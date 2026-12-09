@@ -789,6 +789,10 @@ class UndistortDialog(QDialog):
                 w.wait(5000)
         self._retired_workers.clear()
 
+    def close(self) -> bool:
+        self._shutdown_all_workers()
+        return super().close()
+
     def done(self, result: int) -> None:
         self._shutdown_all_workers()
         super().done(result)

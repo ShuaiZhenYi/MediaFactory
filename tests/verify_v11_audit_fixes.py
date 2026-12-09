@@ -51,7 +51,7 @@ from core.integrity import (
     IntegrityError,
     safe_extract_zip,
     verify_geocalib_integrity,
-    verify_realesrgan_integrity,
+    verify_superres_model_integrity,
 )
 from core.lensfun_db import get_lensfun_db
 from core.media_info import ExifLensInfo, imread_unicode, imwrite_unicode, probe_media
@@ -121,9 +121,9 @@ def _count_frames(video_path: Path) -> int:
 
 
 def test_01_integrity_and_zipslip(tmp: Path) -> None:
-    # 本地已安装的模型和引擎应通过真实 SHA-256 校验
+    # 本地已安装的模型应通过真实 SHA-256 校验
     assert verify_geocalib_integrity(raise_on_error=True)
-    assert verify_realesrgan_integrity(raise_on_error=True)
+    assert verify_superres_model_integrity("4xNomos8k_span_otf_weak_fp32_opset17.onnx", raise_on_error=True)
 
     # 篡改文件必须被强制拦截
     fake_model = tmp / "fake_geo.onnx"
@@ -177,15 +177,12 @@ def test_02_unique_queue_paths_and_atomic_publish(tmp: Path) -> None:
 
 
 def test_03_04_05_enhance_deadlock_mem_and_missing_frames(tmp: Path) -> None:
-    # 问题 4：4K 视频自适应批大小不得再硬编码 150
-    b4k = compute_adaptive_enhance_batch_size(3840, 2160, 7680, 4320, use_realesrgan=True)
-    assert 4 <= b4k <= 12, f"4K Real-ESRGAN 批大小过大: {b4k}"
-    b4k_onnx = compute_adaptive_enhance_batch_size(3840, 2160, 7680, 4320, use_realesrgan=False)
-    assert 1 <= b4k_onnx <= 4, f"4K ONNX 批大小过大: {b4k_onnx}"
+    # 问题 4：4K 视频自适应队列深度不得过大
+    b4k = compute_adaptive_enhance_batch_size(3840, 2160, 7680, 4320)
+    assert 2 <= b4k <= 6, f"4K 超分队列深度过大: {b4k}"
 
-    # 准备一段短测试视频
     vid = tmp / "esr_src.mp4"
-    _make_short_audio_video(vid, vid_sec=1.5, aud_sec=0.5, fps=20)  # 30 帧
+    _make_short_audio_video(vid, vid_sec=1.5, aud_sec=0.5, fps=20)
 
     # 问题 3：模拟取消事件触发，验证超分流水线在 5 秒内干净退出不死锁
     cancel_ev = threading.Event()
@@ -197,39 +194,40 @@ def test_03_04_05_enhance_deadlock_mem_and_missing_frames(tmp: Path) -> None:
 
     threading.Thread(target=_delayed_cancel, daemon=True).start()
     t0 = time.perf_counter()
-    with mock.patch("core.enhance_ops.is_realesrgan_available", return_value=False):
-        def _slow_enhance(fr, *a, **kw):
-            time.sleep(0.08)
-            return cv2.resize(fr, (fr.shape[1] * 2, fr.shape[0] * 2))
+    slow_runner = mock.MagicMock()
 
-        with mock.patch("core.enhance_ops.enhance_frame", side_effect=_slow_enhance):
-            try:
-                process_video_enhance(
-                    str(vid), str(out_cancel),
-                    EnhanceParams(scale_factor=2.0, output_format="mp4"),
-                    HW, cancel_event=cancel_ev,
-                )
-                raise AssertionError("取消后未抛出 InterruptedError")
-            except InterruptedError:
-                pass
+    def _slow_up(fr, *a, **kw):
+        time.sleep(0.08)
+        return cv2.resize(fr, (fr.shape[1] * 2, fr.shape[0] * 2))
+
+    slow_runner.upscale.side_effect = _slow_up
+    with mock.patch("core.enhance_ops._resolve_runner_and_tile", return_value=(slow_runner, "ONNX Slow", 256, 16)):
+        try:
+            process_video_enhance(
+                str(vid), str(out_cancel),
+                EnhanceParams(scale_factor=2.0, output_format="mp4"),
+                HW, cancel_event=cancel_ev,
+            )
+            raise AssertionError("取消后未抛出 InterruptedError")
+        except InterruptedError:
+            pass
     dt_cancel = time.perf_counter() - t0
     assert dt_cancel < 5.0, f"取消退出过慢疑似卡死: {dt_cancel:.2f}s"
     assert not out_cancel.exists()
 
-    # 问题 5：模拟 Real-ESRGAN 漏输出第 5 帧，必须报错拒绝交付坏视频！
+    # 问题 5：模拟推理器在中途缺失帧/报错，必须报错拒绝交付坏视频！
     out_missing = tmp / "esr_missing.mp4"
+    buggy_runner = mock.MagicMock()
+    call_idx = [0]
 
-    def _buggy_cli(in_dir, out_dir, *a, **kw):
-        for p in sorted(Path(in_dir).glob("*.jpg")):
-            if p.stem == "00005":
-                continue  # 故意缺失第 5 帧
-            img = cv2.imread(str(p))
-            up = cv2.resize(img, (img.shape[1] * 2, img.shape[0] * 2))
-            cv2.imwrite(str(Path(out_dir) / p.name), up)
+    def _buggy_up(fr, *a, **kw):
+        call_idx[0] += 1
+        if call_idx[0] == 5:
+            raise RuntimeError("AI 超分引擎缺失第 5 帧输出")
+        return cv2.resize(fr, (fr.shape[1] * 2, fr.shape[0] * 2))
 
-    with mock.patch("core.enhance_ops.is_realesrgan_available", return_value=True), \
-         mock.patch("core.enhance_ops.verify_realesrgan_integrity", return_value=True), \
-         mock.patch("core.enhance_ops._run_realesrgan_cli", side_effect=_buggy_cli):
+    buggy_runner.upscale.side_effect = _buggy_up
+    with mock.patch("core.enhance_ops._resolve_runner_and_tile", return_value=(buggy_runner, "ONNX Test", 256, 16)):
         try:
             process_video_enhance(
                 str(vid), str(out_missing),
@@ -240,7 +238,7 @@ def test_03_04_05_enhance_deadlock_mem_and_missing_frames(tmp: Path) -> None:
         except RuntimeError as exc:
             assert "缺失" in str(exc) or "不完整" in str(exc), f"非预期报错: {exc}"
     assert not out_missing.exists(), "缺帧失败后不应存在输出成品"
-    print(f"[PASS 03/04/05] 4K 自适应批大小={b4k}, 取消无死锁 ({dt_cancel:.2f}s), 缺帧硬拦截均验证通过")
+    print(f"[PASS 03/04/05] 4K 自适应队列深度={b4k}, 取消无死锁 ({dt_cancel:.2f}s), 缺帧硬拦截均验证通过")
 
 
 def test_04b_tracker_streaming_disk_prefix(tmp: Path) -> None:
@@ -299,7 +297,7 @@ def test_06_no_shortest_truncation_and_vfr(tmp: Path) -> None:
     assert n_trk >= 148, f"跟随剪切被短音轨截断！预期 150 帧，实际 {n_trk} 帧"
 
     out_esr = tmp / "esr_5s.mp4"
-    with mock.patch("core.enhance_ops.is_realesrgan_available", return_value=False):
+    with mock.patch("core.enhance_ops._resolve_runner_and_tile", return_value=(None, "Lanczos4", 256, 16)):
         process_video_enhance(str(src), str(out_esr), EnhanceParams(scale_factor=1.0, output_format="mp4"), HW)
     n_esr = _count_frames(out_esr)
     assert n_esr >= 148, f"视频超分被短音轨截断！预期 150 帧，实际 {n_esr} 帧"
@@ -548,7 +546,7 @@ def test_13_alpha_and_hdr10(tmp: Path) -> None:
 
     # 图片超分也保留 Alpha
     out_esr_png = tmp / "alpha_esr.png"
-    with mock.patch("core.enhance_ops.is_realesrgan_available", return_value=False):
+    with mock.patch("core.enhance_ops._resolve_runner_and_tile", return_value=(None, "Lanczos4", 256, 16)):
         process_image_enhance(str(src_png), str(out_esr_png), EnhanceParams(scale_factor=2.0, output_format="png"), HW)
     res_esr = imread_unicode(str(out_esr_png), preserve_alpha=True)
     assert res_esr.shape == (160, 200, 4) and res_esr[5, 5, 3] == 0 and res_esr[80, 100, 3] == 255

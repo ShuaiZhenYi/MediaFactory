@@ -23,15 +23,22 @@ if str(ROOT) not in sys.path:
 
 from core.atomic_io import staged_output_path
 from core.enhance_ops import (
+    DEFAULT_PHOTO_MODEL,
+    DEFAULT_VIDEO_MODEL,
     EnhanceParams,
     OnnxSuperResRunner,
+    apply_flat_region_artifact_guard,
+    compute_adaptive_enhance_batch_size,
     enhance_frame_with_engine,
     get_cached_onnx_runner,
+    get_models_for_media,
+    is_superres_model_available,
     process_video_enhance,
+    resolve_model_key,
 )
 from core.hardware import CREATE_NO_WINDOW, HardwareSettings, detect_hardware
 from core.image_ops import ImageProcessOptions, _apply_transform_and_color, process_image_file
-from core.integrity import IntegrityError, safe_extract_zip, verify_geocalib_integrity
+from core.integrity import IntegrityError, safe_extract_zip, verify_geocalib_integrity, verify_superres_model_integrity
 from core.lensfun_db import LensfunDatabase, LensfunProfile
 from core.media_info import extract_video_frame, imread_unicode, imwrite_unicode, probe_media
 from core.perspective import PerspectiveParams, compute_output_size, resolve_points_for_shape, validate_quad_points
@@ -195,8 +202,9 @@ class TestRoadmapFixes(unittest.TestCase):
         src = self.tmp_path / "src.mp4"
         _make_video(src, dur_sec=2.0, fps=20, audio_sec=1.0)
 
+        # MF-04: 满队列 + 编码管道提前关闭 (BrokenPipeError) 不得死锁
         out_bp = self.tmp_path / "bp.mp4"
-        with mock.patch("core.enhance_ops.is_realesrgan_available", return_value=False), \
+        with mock.patch("core.enhance_ops._resolve_runner_and_tile", return_value=(None, "Lanczos4", 256, 16)), \
              mock.patch("core.enhance_ops.compute_adaptive_enhance_batch_size", return_value=2):
             orig_popen = subprocess.Popen
 
@@ -212,21 +220,71 @@ class TestRoadmapFixes(unittest.TestCase):
             self.assertLess(time.perf_counter() - t0, 6.0)
             self.assertFalse(out_bp.exists())
 
-        out_miss = self.tmp_path / "miss.mp4"
+        # MF-06: 推理器产出错误尺寸或异常帧时硬拦截，不交付坏视频
+        out_bad = self.tmp_path / "bad_frame.mp4"
+        bad_runner = mock.MagicMock()
+        bad_runner.upscale.side_effect = RuntimeError("模拟单帧推理缺失")
+        with mock.patch("core.enhance_ops._resolve_runner_and_tile", return_value=(bad_runner, "ONNX Test", 256, 16)):
+            with self.assertRaisesRegex(RuntimeError, "缺失"):
+                process_video_enhance(str(src), str(out_bad), EnhanceParams(scale_factor=2.0, output_format="mp4"), HW_CPU)
+        self.assertFalse(out_bad.exists())
 
-        def _drop_frame_cli(in_dir, out_dir, *a, **kw):
-            for p in sorted(Path(in_dir).glob("*.jpg")):
-                if p.stem == "00003":
-                    continue
-                arr = cv2.imread(str(p))
-                cv2.imwrite(str(Path(out_dir) / p.name), cv2.resize(arr, (arr.shape[1] * 2, arr.shape[0] * 2)))
+        # 4K 队列深度受内存预算保护
+        self.assertLessEqual(compute_adaptive_enhance_batch_size(3840, 2160, 7680, 4320), 6)
 
-        with mock.patch("core.enhance_ops.is_realesrgan_available", return_value=True), \
-             mock.patch("core.enhance_ops.verify_realesrgan_integrity", return_value=True), \
-             mock.patch("core.enhance_ops._run_realesrgan_cli", side_effect=_drop_frame_cli):
-            with self.assertRaisesRegex(RuntimeError, "缺失|不完整"):
-                process_video_enhance(str(src), str(out_miss), EnhanceParams(scale_factor=2.0, ai_blend=0.8, output_format="mp4"), HW_CPU)
-        self.assertFalse(out_miss.exists())
+    def test_nextgen_dual_track_models_and_artifact_guard(self) -> None:
+        # 照片与视频严格分轨，且旧别名平滑映射
+        photo_list = get_models_for_media("image")
+        video_list = get_models_for_media("video")
+        self.assertEqual(photo_list[0][0], DEFAULT_PHOTO_MODEL)
+        self.assertEqual(video_list[0][0], DEFAULT_VIDEO_MODEL)
+        self.assertEqual(resolve_model_key("realesrgan-x4plus"), DEFAULT_PHOTO_MODEL)
+        self.assertEqual(resolve_model_key("realesr-animevideov3"), DEFAULT_VIDEO_MODEL)
+
+        # 平坦区伪影守门员：压制光滑门板周期网纹，同时 100% 保护门锁/锐利边缘
+        h, w = 240, 320
+        base = np.full((h, w, 3), 165, dtype=np.uint8)
+        # 左半边画高对比门锁与边缘
+        cv2.rectangle(base, (30, 50), (110, 190), (35, 35, 40), -1)
+        cv2.rectangle(base, (30, 50), (110, 190), (230, 230, 235), 4)
+        cv2.putText(base, "LOCK", (38, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (240, 240, 240), 2)
+
+        # 模拟 AI 输出：左侧更锐利，右侧光滑门板却被画上了强烈竖向纱窗伪影
+        ai_hallucinated = base.copy()
+        yy, xx = np.mgrid[0:h, 150:w]
+        grid_noise = (18.0 * np.sin(xx * np.pi * 0.5) + 10.0 * np.cos(yy * np.pi * 0.5)).astype(np.float32)
+        for c in range(3):
+            ai_hallucinated[:, 150:w, c] = np.clip(ai_hallucinated[:, 150:w, c].astype(np.float32) + grid_noise, 0, 255).astype(np.uint8)
+
+        guarded = apply_flat_region_artifact_guard(base, ai_hallucinated, strength=0.85)
+
+        def _lap_std(arr: np.ndarray) -> float:
+            g = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            return float(cv2.Laplacian(g, cv2.CV_32F).std())
+
+        door_before = _lap_std(ai_hallucinated[20:220, 170:300])
+        door_after = _lap_std(guarded[20:220, 170:300])
+        lock_before = _lap_std(ai_hallucinated[45:195, 25:115])
+        lock_after = _lap_std(guarded[45:195, 25:115])
+
+        self.assertLess(door_after, door_before * 0.45, f"门板纱窗网纹抑制不足: {door_before:.1f} -> {door_after:.1f}")
+        self.assertGreater(lock_after, lock_before * 0.90, f"门锁锐利边缘被误伤: {lock_before:.1f} -> {lock_after:.1f}")
+
+        # 校验内置模型篡改拦截
+        fake_sr = self.tmp_path / "4xNomos2_hq_dat2_fp32.onnx"
+        fake_sr.write_bytes(b"tampered")
+        with self.assertRaises(IntegrityError):
+            verify_superres_model_integrity(fake_sr, raise_on_error=True)
+
+        # 若本机已安装视频 SPAN 模型，直接实测端到端帧推理
+        if is_superres_model_available(DEFAULT_VIDEO_MODEL, media_type="video"):
+            sample = np.full((64, 80, 3), 140, dtype=np.uint8)
+            cv2.rectangle(sample, (10, 10), (70, 54), (40, 80, 200), 3)
+            out_fr, eng = enhance_frame_with_engine(
+                sample, EnhanceParams(model_name=DEFAULT_VIDEO_MODEL, scale_factor=2.0), media_type="video"
+            )
+            self.assertEqual(out_fr.shape, (128, 160, 3))
+            self.assertIn(DEFAULT_VIDEO_MODEL, eng)
 
     def test_mf05_ffmpeg_silent_hang_cancellable(self) -> None:
         cancel_ev = threading.Event()

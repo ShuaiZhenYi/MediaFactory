@@ -3,9 +3,7 @@ opencv-python>=4.10
 numpy>=1.26
 pillow>=10.0
 imageio-ffmpeg>=0.5
-# 默认跨平台 CPU 版 ONNX Runtime（GeoCalib AI 约 0.3s/图）；
-# 如需为自定义 .onnx 超分模型启用 GPU 加速，可替换为：
-#   Windows 通用显卡: pip install onnxruntime-directml
-#   NVIDIA CUDA 显卡: pip install onnxruntime-gpu
-onnxruntime>=1.18
+# Windows 默认启用 DirectML GPU 硬件加速（支持 NVIDIA / AMD / Intel 全系显卡，无需安装 CUDA Toolkit）
+onnxruntime-directml>=1.18; sys_platform == "win32"
+onnxruntime>=1.18; sys_platform != "win32"
 psutil>=5.9

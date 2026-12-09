@@ -12,19 +12,20 @@ A modern, hardware-accelerated Windows desktop tool for image & video processing
 - **Lens Undistortion & Auto Upright** — GeoCalib AI camera calibration, Lensfun database (1,100+ lenses), straight-line guard, cropped-frame optical center recovery, and 3-point line calibration.
 - **4-Point Perspective Rectification** — Flatten blackboards, whiteboards, and documents for both images and videos. Undistortion + perspective are fused into a single LUT remap, so pixels are resampled only once (less quality loss); video output is still re-encoded, so it is not lossless end to end.
 - **Follow Crop** — Auto subject tracking with gimbal deadband smoothing, sub-pixel crop rendering, and global re-acquisition when subjects leave and re-enter the frame.
-- **GPU AI Super-Resolution** — Real-ESRGAN NCNN Vulkan pipeline (downloaded by `setup_engines.py`, not shipped in the repository) + custom `.onnx` support.
+- **Next-Gen Photo & Video AI Super-Resolution** — Dedicated 2024–2025 ONNX pipelines (downloaded & SHA-256 verified by `setup_engines.py`): **DAT-2 Transformer / RealPLKSR** for flagship photo quality and **NTIRE 2024 SPAN** for fast, artifact-free video upscaling, paired with a **Flat-Region Artifact Guard** and Windows **DirectML GPU** acceleration + custom `.onnx` support.
 - **Interactive Task Pipeline** — Chain multiple steps with runtime human-in-the-loop checkpoints, dark/light themes, and English/Chinese UI toggle.
 
 ### Quick Start
 ```bash
 pip install -r requirements.txt
-python setup_engines.py   # downloads GeoCalib ONNX; on Windows also Real-ESRGAN NCNN Vulkan
+python setup_engines.py   # downloads & SHA-256 verifies GeoCalib + next-gen photo/video ONNX models
 python main.py            # or double-click start.bat on Windows
 ```
 
-- Only the Lensfun lens database (`engines/lensfun/*.xml`) is tracked in Git. The GeoCalib model (`engines/geocalib/`) and Real-ESRGAN engine (`engines/realesrgan/`) are fetched by `setup_engines.py` and ignored by Git.
+- Only the Lensfun lens database (`engines/lensfun/*.xml`) is tracked in Git. The GeoCalib model (`engines/geocalib/`) and next-gen ONNX super-resolution models (`engines/superres/`) are fetched & verified by `setup_engines.py` and ignored by Git.
+- Windows installs `onnxruntime-directml` by default for out-of-the-box GPU acceleration across NVIDIA, AMD, and Intel GPUs without requiring CUDA Toolkit.
 - FFmpeg is taken from `PATH` first, falling back to the binary bundled with `imageio-ffmpeg`.
-- Windows is the primary target. On macOS/Linux, `setup_engines.py` does not install Real-ESRGAN, while file/folder open actions use cross-platform `QDesktopServices`.
+- See [CHANGELOG.md](CHANGELOG.md) for full release notes.
 
 ### Known Issues & Roadmap
 A code audit of baseline `b7c2a1f` identified 27 issues (2 × P0, 17 × P1, 8 × P2). All 27 items have been fixed and covered by automated regression tests; see [已知问题与分阶段修复计划（Roadmap）](#roadmap).
@@ -39,19 +40,20 @@ A code audit of baseline `b7c2a1f` identified 27 issues (2 × P0, 17 × P1, 8 ×
 - **镜头去畸变与移轴扶正** — GeoCalib AI 视觉标定、Lensfun 1,100+ 实测镜头库、直线守门员防误弯、已裁剪画幅光心还原、3 点画线标定。
 - **四点透视拉平** — 黑板、白板、文档拍照拍平（支持图片与视频）。去畸变与透视映射融合为一张查找表，只做一次重采样以减少画质损失；视频的中间文件与最终导出仍经过有损编码，并非端到端无损。
 - **跟随剪切** — 人物/物品自动追踪、云台死区防抖、亚像素裁剪、目标离开镜头后自动停稳与全画面重捕获。
-- **GPU AI 画质增强** — 支持 Real-ESRGAN NCNN Vulkan 异步流水线（引擎不随仓库提供，需运行 `setup_engines.py` 下载），支持自定义 `.onnx` 模型。
+- **照片 / 视频双轨新一代 AI 画质增强** — 彻底淘汰老旧 Real-ESRGAN，改用 2024–2025 新一代 ONNX 模型（由 `setup_engines.py` 锁定版本与 SHA-256 校验下载）：照片默认 **DAT-2 Transformer / RealPLKSR** 旗舰质感，视频默认 **NTIRE 2024 冠军 SPAN** 高速均衡，内置**平坦区伪影守门员**消除光滑门板/墙面错误网纹，Windows 默认启用 **DirectML 全系显卡 GPU 加速**，并支持自定义 `.onnx` 模型。
 - **可交互任务链** — 多步自由串联并支持运行前弹窗确认，深色/浅色主题与中/英界面一键切换。
 
 ### 快速开始
 ```bash
 pip install -r requirements.txt
-python setup_engines.py   # 下载 GeoCalib ONNX 模型；Windows 下同时下载 Real-ESRGAN NCNN Vulkan 引擎
+python setup_engines.py   # 下载并校验 GeoCalib 与新一代照片 / 视频 ONNX 超分模型
 python main.py            # Windows 也可双击 start.bat
 ```
 
-- 仓库内只跟踪 Lensfun 镜头库（`engines/lensfun/*.xml`）。GeoCalib 模型（`engines/geocalib/`）与 Real-ESRGAN 引擎（`engines/realesrgan/`）由 `setup_engines.py` 下载，已被 `.gitignore` 忽略。
-- FFmpeg 优先使用 `PATH` 中的版本，找不到时回退到 `imageio-ffmpeg` 自带的二进制。
-- 当前以 Windows 为主要平台。macOS / Linux 下 `setup_engines.py` 不会安装 Real-ESRGAN，文件与输出目录打开入口已改用跨平台 `QDesktopServices`。
+- 仓库内只跟踪 Lensfun 镜头库（`engines/lensfun/*.xml`）。GeoCalib 模型（`engines/geocalib/`）与新一代超分模型（`engines/superres/`）由 `setup_engines.py` 按固定版本与 SHA-256 校验下载，已被 `.gitignore` 忽略。
+- Windows 默认安装 `onnxruntime-directml`，无需配置 CUDA 即可在 NVIDIA / AMD / Intel 全系显卡上开箱启用 GPU 推理。
+- FFmpeg 优先使用 `PATH` 中的版本，找不到时回退到 `imageio-ffmpeg` 自带的二进制；文件与输出目录打开入口已采用跨平台 `QDesktopServices`。
+- 完整版本变更记录请见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -200,4 +202,4 @@ python main.py            # Windows 也可双击 start.bat
 
 ## License
 
-MIT License — powered by [GeoCalib](https://github.com/cvg/GeoCalib), [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), and [Lensfun](https://github.com/lensfun/lensfun).
+MIT License — powered by [GeoCalib](https://github.com/cvg/GeoCalib), [DAT](https://github.com/zhengchen1999/DAT), [RealPLKSR](https://github.com/dslisleedh/PLKSR), [SPAN](https://github.com/hongyuanyu/SPAN), and [Lensfun](https://github.com/lensfun/lensfun).

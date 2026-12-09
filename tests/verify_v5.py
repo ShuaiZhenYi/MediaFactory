@@ -18,7 +18,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.enhance_ops import EnhanceParams, is_realesrgan_available, process_image_enhance, process_video_enhance
+from core.enhance_ops import (
+    DEFAULT_PHOTO_MODEL,
+    DEFAULT_VIDEO_MODEL,
+    EnhanceParams,
+    is_superres_model_available,
+    process_image_enhance,
+    process_video_enhance,
+)
 from core.hardware import HardwareSettings, detect_hardware
 from core.media_info import imread_unicode, probe_media
 from core.undistort import UndistortParams, undistort_image
@@ -29,16 +36,15 @@ from tests.verify_v2 import make_moving_subject_video
 def main() -> int:
     caps = detect_hardware()
     hw = HardwareSettings(preferred_backend="auto", use_opencl=caps.opencl_available)
-    assert is_realesrgan_available(), "Real-ESRGAN Vulkan 引擎未就绪!"
+    assert is_superres_model_available(DEFAULT_VIDEO_MODEL), "新一代 ONNX 超分模型未就绪!"
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
-        print("=== 1. Real-ESRGAN Vulkan GPU 真实 AI 超分实测 ===")
-        # 生成带多尺度纹理与文字的合成测试图，验证 AI 超分与对比度保真
-        real_crop = np.full((360, 480, 3), (110, 120, 130), dtype=np.uint8)
-        cv2.rectangle(real_crop, (24, 24), (456, 336), (70, 95, 135), 4)
-        cv2.putText(real_crop, "Real-ESRGAN GPU", (42, 195), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (240, 240, 240), 3)
+        print("=== 1. 新一代 ONNX AI 超分实测（照片 + 视频双轨） ===")
+        real_crop = np.full((240, 320, 3), (110, 120, 130), dtype=np.uint8)
+        cv2.rectangle(real_crop, (24, 24), (296, 216), (70, 95, 135), 4)
+        cv2.putText(real_crop, "NextGen ONNX", (32, 130), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (240, 240, 240), 3)
 
         src_img = str(tmp_dir / "real_desk_crop.jpg")
         cv2.imencode(".jpg", real_crop, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tofile(src_img)
@@ -48,31 +54,29 @@ def main() -> int:
         eng_i = process_image_enhance(
             src_img,
             out_ai_img,
-            EnhanceParams(model_name="realesrgan-x4plus", scale_factor=2.0, ai_blend=1.0, output_format="png"),
+            EnhanceParams(model_name="purephoto-realplksr", scale_factor=2.0, ai_blend=1.0, output_format="png"),
             hw,
         )
         dt_i = time.perf_counter() - t0
         ai_img = imread_unicode(out_ai_img)
-        # 检验色彩与中低对比度纹理不发淡（平均亮度/标准差与原图高度一致）
         orig_std = float(real_crop.astype(np.float32).std())
         ai_std = float(ai_img.astype(np.float32).std())
         print(f"真实照片 AI 2x 重建: {real_crop.shape[1]}×{real_crop.shape[0]} -> {ai_img.shape[1]}×{ai_img.shape[0]}, 耗时={dt_i:.2f}s, 引擎={eng_i}, 对比度保真 std {orig_std:.1f}->{ai_std:.1f}")
         assert ai_img.shape[1] == real_crop.shape[1] * 2 and ai_std > orig_std * 0.90
 
-        # 视频 2x Real-ESRGAN Vulkan 批量 AI 超分 + NVENC 硬编实测
         src_vid = str(tmp_dir / "vid_raw.mp4")
-        make_moving_subject_video(src_vid, caps.ffmpeg_path, w=480, h=270, n_frames=24)
+        make_moving_subject_video(src_vid, caps.ffmpeg_path, w=320, h=180, n_frames=16)
         out_ai_vid = str(tmp_dir / "vid_ai_2x.mp4")
         t0 = time.perf_counter()
         eng_v = process_video_enhance(
             src_vid,
             out_ai_vid,
-            EnhanceParams(model_name="realesr-animevideov3", scale_factor=2.0, ai_blend=1.0, output_format="mp4"),
+            EnhanceParams(model_name=DEFAULT_VIDEO_MODEL, scale_factor=2.0, ai_blend=1.0, output_format="mp4"),
             hw,
         )
         v_info = probe_media(out_ai_vid)
-        print(f"视频 24帧 AI 2x 超分: 耗时={time.perf_counter()-t0:.2f}s, 引擎={eng_v}, 输出={v_info.detail_text}, 音轨={v_info.has_audio}")
-        assert v_info.width == 960 and v_info.height == 540 and v_info.has_audio
+        print(f"视频 16帧 AI 2x 超分: 耗时={time.perf_counter()-t0:.2f}s, 引擎={eng_v}, 输出={v_info.detail_text}, 音轨={v_info.has_audio}")
+        assert v_info.width == 640 and v_info.height == 360 and v_info.has_audio
 
         print("\n=== 2. 精确场景：原 1080×720 广角画面被裁剪成右侧 720×720 去畸变 ===")
         big_1080 = np.full((720, 1080, 3), (230, 232, 235), dtype=np.uint8)
@@ -112,7 +116,7 @@ def main() -> int:
         print(f"CropOriginWidget 精确换算: cx_norm={cx_n:.3f} (期望 0.250), cy_norm={cy_n:.3f} (期望 0.500), focal_scale={fsc:.3f} (期望 1.500)")
         assert abs(cx_n - 0.25) < 1e-4 and abs(cy_n - 0.50) < 1e-4 and abs(fsc - 1.50) < 1e-4
 
-        shot_dir = ROOT / "tests" / "_ui_shots_v5"
+        shot_dir = tmp_dir / "_ui_shots_v5"
         shot_dir.mkdir(parents=True, exist_ok=True)
 
         # 截图 1：真实照片 Real-ESRGAN x4plus 2x 放大 240% 对比界面

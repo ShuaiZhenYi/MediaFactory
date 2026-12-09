@@ -310,7 +310,7 @@ class MainWindow(QMainWindow):
         sec_smart.add_tool_button("perspective", "四点透视拉平", "黑板 / 白板 / 文档平面矫正", lambda: self._open_perspective())
         sec_smart.add_tool_button("lens", "镜头去畸变", "AI 标定 · 实测镜头库 · 移轴", lambda: self._open_undistort())
         sec_smart.add_tool_button("track", "跟随剪切", "目标锁定 · 云台防抖 · 出画重捕", lambda: self._open_track_crop())
-        sec_smart.add_tool_button("spark", "画质增强", "Real-ESRGAN GPU 超清重建", lambda: self._open_enhance())
+        sec_smart.add_tool_button("spark", "画质增强", "DAT-2 照片旗舰 / SPAN 视频超清", lambda: self._open_enhance())
         sec_smart.add_tool_button("merge", "去畸变与拍平融合", "两步合一 · 单次重映射输出", lambda: self._open_combined())
         self._sections.append(sec_smart)
         sb_lay.addWidget(sec_smart)
