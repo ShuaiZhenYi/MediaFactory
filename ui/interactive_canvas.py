@@ -31,7 +31,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from .drop_helpers import extract_dropped_media
+from .drop_helpers import dispatch_dropped_urls, has_droppable_urls
 from .i18n import tr_text
 
 
@@ -115,7 +115,7 @@ class QuadSelectCanvas(QWidget):
         self._pan_start = QPointF()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and extract_dropped_media(event.mimeData().urls()):
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             self._drag_hover = True
             self.update()
             event.acceptProposedAction()
@@ -127,9 +127,7 @@ class QuadSelectCanvas(QWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.update()
-        files = extract_dropped_media(event.mimeData().urls())
-        if files:
-            self.filesDropped.emit(files)
+        if dispatch_dropped_urls(self, event.mimeData().urls(), None, self.filesDropped.emit):
             event.acceptProposedAction()
 
     def set_image(self, img_bgr: np.ndarray, initial_points: Optional[Sequence[Sequence[float]]] = None) -> None:
@@ -473,7 +471,7 @@ class CompareCanvas(QWidget):
         self.update()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and extract_dropped_media(event.mimeData().urls()):
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             self._drag_hover = True
             self.update()
             event.acceptProposedAction()
@@ -485,9 +483,7 @@ class CompareCanvas(QWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.update()
-        files = extract_dropped_media(event.mimeData().urls())
-        if files:
-            self.filesDropped.emit(files)
+        if dispatch_dropped_urls(self, event.mimeData().urls(), None, self.filesDropped.emit):
             event.acceptProposedAction()
 
     def set_images(self, orig_bgr: np.ndarray, proc_bgr: Optional[np.ndarray] = None, reset_zoom: bool = False) -> None:
@@ -799,7 +795,7 @@ class SubjectTrackCanvas(QWidget):
         self.update()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and extract_dropped_media(event.mimeData().urls()):
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             self._drag_hover = True
             self.update()
             event.acceptProposedAction()
@@ -811,9 +807,7 @@ class SubjectTrackCanvas(QWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.update()
-        files = extract_dropped_media(event.mimeData().urls())
-        if files:
-            self.filesDropped.emit(files)
+        if dispatch_dropped_urls(self, event.mimeData().urls(), None, self.filesDropped.emit):
             event.acceptProposedAction()
 
     def set_frame(

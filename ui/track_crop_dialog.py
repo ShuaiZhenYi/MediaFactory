@@ -39,6 +39,7 @@ from core.tracker_crop import (
     track_video_trajectory_with_status,
 )
 from .interactive_canvas import SubjectTrackCanvas, bgr_to_qpixmap
+from .thread_guard import retire_qthread
 
 
 class _TrackPreviewWorker(QThread):
@@ -90,10 +91,13 @@ class TrackCropDialog(QDialog):
         self._total_frames: int = 1
         self._fps: float = 30.0
         self._cur_frame_idx: int = 0
+        self._cur_time_sec: float = 0.0
 
         self._anchor_frame_idx: int = 0
+        self._anchor_time_sec: Optional[float] = None
         self._anchor_bbox: Optional[BBox] = None
         self._keyframes: Dict[int, BBox] = {}
+        self._keyframe_times: Dict[float, BBox] = {}
         self._tracked_raw: Optional[List[BBox]] = None
         self._tracked_crops: Optional[List[Tuple[int, int, int, int]]] = None
         self._worker: Optional[_TrackPreviewWorker] = None
@@ -108,19 +112,7 @@ class TrackCropDialog(QDialog):
             self._load_file(initial_files[0])
 
     def _retire_worker(self, worker: Optional[_TrackPreviewWorker]) -> None:
-        if worker is None:
-            return
-        worker.cancel_event.set()
-        try:
-            worker.disconnect()
-        except Exception:
-            pass
-        if worker.isRunning():
-            if worker not in self._retired_workers:
-                self._retired_workers.append(worker)
-                worker.finished.connect(lambda w=worker: self._cleanup_retired(w))
-        else:
-            worker.deleteLater()
+        retire_qthread(worker, wait_ms=30)
 
     def _cleanup_retired(self, worker: QThread) -> None:
         if worker in self._retired_workers:
@@ -134,16 +126,9 @@ class TrackCropDialog(QDialog):
             if w is not None and w not in workers:
                 workers.append(w)
         self._worker = None
-        for w in workers:
-            if isinstance(w, _TrackPreviewWorker):
-                w.cancel_event.set()
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
-                w.wait(5000)
         self._retired_workers.clear()
+        for w in workers:
+            retire_qthread(w, wait_ms=50)
 
     def done(self, result: int) -> None:
         self._shutdown_workers()
@@ -341,10 +326,13 @@ class TrackCropDialog(QDialog):
         self._file_path = fpath
         self._media_type = mtype
         self._keyframes.clear()
+        self._keyframe_times.clear()
         self._tracked_raw = None
         self._tracked_crops = None
         self._cur_frame_idx = 0
+        self._cur_time_sec = 0.0
         self._anchor_frame_idx = 0
+        self._anchor_time_sec = 0.0 if mtype == "video" else None
         self._anchor_bbox = None
 
         try:
@@ -414,6 +402,11 @@ class TrackCropDialog(QDialog):
         ok, fr = self._cap.read()
         if not ok or fr is None:
             return
+        pos_ms = float(self._cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+        if pos_ms > 0.0 or frame_idx == 0:
+            self._cur_time_sec = max(0.0, pos_ms / 1000.0)
+        else:
+            self._cur_time_sec = float(frame_idx) / max(1.0, self._fps)
         self._frame_bgr = fr
 
         # 如果已经试算过追踪轨迹，拖时间轴时直接实时展示追踪绿框与平滑蓝裁切框！
@@ -435,6 +428,7 @@ class TrackCropDialog(QDialog):
             return
         box, tag = subjects[0]
         self._anchor_frame_idx = self._cur_frame_idx
+        self._anchor_time_sec = self._cur_time_sec if self._media_type == "video" else None
         self._anchor_bbox = tuple(float(v) for v in box)  # type: ignore[assignment]
         self._tracked_raw = None
         self._tracked_crops = None
@@ -443,8 +437,9 @@ class TrackCropDialog(QDialog):
         self._refresh_crop_overlay()
 
     def _on_bbox_drawn(self, bbox: BBox) -> None:
-        # 用户每次手动画框时，更新权威锚帧与锚框并作废旧试算轨迹，防止预览帧与导出起点错位
+        # 用户每次手动画框时，更新权威锚帧/时间戳与锚框并作废旧试算轨迹，防止预览帧与导出起点错位
         self._anchor_frame_idx = self._cur_frame_idx
+        self._anchor_time_sec = self._cur_time_sec if self._media_type == "video" else None
         self._anchor_bbox = tuple(float(v) for v in bbox)  # type: ignore[assignment]
         self._tracked_raw = None
         self._tracked_crops = None
@@ -454,7 +449,10 @@ class TrackCropDialog(QDialog):
         box = self.canvas.get_bbox()
         if box is None:
             return
-        self._keyframes[self._cur_frame_idx] = tuple(float(v) for v in box)  # type: ignore[assignment]
+        box_t = tuple(float(v) for v in box)
+        self._keyframes[self._cur_frame_idx] = box_t  # type: ignore[assignment]
+        if self._media_type == "video":
+            self._keyframe_times[self._cur_time_sec] = box_t  # type: ignore[assignment]
         self._tracked_raw = None
         self._tracked_crops = None
         self.track_status_lbl.setText(f"📌 已记录第 {self._cur_frame_idx} 帧为纠偏关键帧（共 {len(self._keyframes)} 个关键帧），点击试算或立即执行生效。")
@@ -501,7 +499,9 @@ class TrackCropDialog(QDialog):
         return TrackCropParams(
             init_bbox=box,
             init_frame_idx=self._anchor_frame_idx,
+            init_time_sec=self._anchor_time_sec if self._media_type == "video" else None,
             keyframes=dict(self._keyframes),
+            keyframe_times=dict(self._keyframe_times) if self._media_type == "video" else {},
             aspect_mode=str(self.aspect_combo.currentData()),
             view_scale=float(self.scale_spin.value()),
             vertical_bias=float(self.bias_spin.value()),

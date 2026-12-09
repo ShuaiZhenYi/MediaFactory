@@ -48,7 +48,7 @@ def main() -> int:
         cv2.imencode(".jpg", blurry, [cv2.IMWRITE_JPEG_QUALITY, 72])[1].tofile(src_img)
 
         out_enh_img = str(tmp_dir / "enhanced_2x.png")
-        p_enh = EnhanceParams(model_name="clearreality-span", preset="document", scale_factor=2.0, denoise_strength=0.25, sharpen_strength=1.0, clarity_strength=0.4, output_format="png")
+        p_enh = EnhanceParams(model_name="clearreality-span", scale_factor=2.0, output_format="png")
         t0 = time.perf_counter()
         eng_i = process_image_enhance(src_img, out_enh_img, p_enh, hw)
         dt_i = time.perf_counter() - t0
@@ -67,7 +67,7 @@ def main() -> int:
         eng_v = process_video_enhance(
             src_vid,
             out_enh_vid,
-            EnhanceParams(model_name=DEFAULT_VIDEO_MODEL, preset="denoise_video", scale_factor=1.5, denoise_strength=0.5, sharpen_strength=0.6, output_format="mp4"),
+            EnhanceParams(model_name=DEFAULT_VIDEO_MODEL, scale_factor=1.5, output_format="mp4"),
             hw,
         )
         v_info = probe_media(out_enh_vid)

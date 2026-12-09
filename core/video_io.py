@@ -6,7 +6,7 @@ import queue
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -101,14 +101,9 @@ class StderrDrainer:
 
 
 def terminate_process_safely(proc: Optional[subprocess.Popen]) -> None:
-    """安全终止并回收子进程（关闭 stdin/stderr，避免句柄泄漏与僵尸进程）。"""
+    """安全终止并回收子进程：先 terminate/kill 并等待退出，再关闭管道，避免句柄阻塞死锁。"""
     if proc is None:
         return
-    try:
-        if proc.stdin is not None and not proc.stdin.closed:
-            proc.stdin.close()
-    except Exception:
-        pass
     try:
         if proc.poll() is None:
             proc.terminate()
@@ -122,16 +117,12 @@ def terminate_process_safely(proc: Optional[subprocess.Popen]) -> None:
                     pass
     except Exception:
         pass
-    try:
-        if proc.stderr is not None and not proc.stderr.closed:
-            proc.stderr.close()
-    except Exception:
-        pass
-    try:
-        if proc.stdout is not None and not proc.stdout.closed:
-            proc.stdout.close()
-    except Exception:
-        pass
+    for pipe in (proc.stdin, proc.stderr, proc.stdout):
+        try:
+            if pipe is not None and not pipe.closed:
+                pipe.close()
+        except Exception:
+            pass
 
 
 def resolve_container_video_codec(output_format: str, requested_codec: str) -> str:
@@ -221,7 +212,7 @@ def adapt_encoder_for_hdr(
     eff_codec = codec_family
     if wants_10bit and codec_family.lower() == "h264":
         # H.264 硬件编码普遍不支持 10-bit HDR，优先切换 HEVC 以完整保留 10-bit HDR
-        if caps.hevc_nvenc or caps.hevc_qsv or caps.hevc_amf:
+        if caps.nvenc_hevc or caps.qsv_hevc or caps.amf_hevc:
             eff_codec = "hevc"
 
     enc = resolve_video_encoder(eff_codec, caps, hw_settings, quality_crf=quality_crf)
@@ -308,6 +299,62 @@ def choose_output_fps(info: MediaInfo, cap_fps: float = 0.0) -> float:
     return 25.0
 
 
+_FFMPEG_FEAT_LOCK = threading.Lock()
+_FFMPEG_FEAT_CACHE: Dict[str, Dict[str, bool]] = {}
+
+
+def probe_ffmpeg_features(ffmpeg_path: str) -> Dict[str, bool]:
+    """探测 FFmpeg 版本与可用滤镜特性（如 fps_mode、zscale+tonemap、colorspace），按路径缓存。"""
+    key = str(ffmpeg_path)
+    with _FFMPEG_FEAT_LOCK:
+        cached = _FFMPEG_FEAT_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
+
+    feats = {
+        "fps_mode": True,
+        "zscale_tonemap": False,
+        "colorspace": False,
+    }
+    try:
+        r_help = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-h", "full"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5.0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        help_txt = (r_help.stdout or "") + "\n" + (r_help.stderr or "")
+        if "fps_mode" in help_txt:
+            feats["fps_mode"] = True
+        elif "vsync" in help_txt:
+            feats["fps_mode"] = False
+    except Exception:
+        pass
+
+    try:
+        r_flt = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5.0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        flt_txt = (r_flt.stdout or "") + "\n" + (r_flt.stderr or "")
+        feats["zscale_tonemap"] = ("zscale" in flt_txt) and ("tonemap" in flt_txt)
+        feats["colorspace"] = "colorspace" in flt_txt
+    except Exception:
+        pass
+
+    with _FFMPEG_FEAT_LOCK:
+        _FFMPEG_FEAT_CACHE[key] = dict(feats)
+    return feats
+
+
 class VideoFrameStream:
     """统一视频帧流读取器：自动按需切换极速 OpenCV 解码与 FFmpeg VFR/HDR 精确管线解码。
 
@@ -336,6 +383,8 @@ class VideoFrameStream:
         self.start_sec = max(0.0, float(start_sec))
         self.end_sec = max(0.0, float(end_sec))
         self._cap: Optional[cv2.VideoCapture] = None
+        self._cap_lock = threading.Lock()
+        self._aborted = threading.Event()
         self._proc: Optional[subprocess.Popen] = None
         self._stderr: Optional[StderrDrainer] = None
 
@@ -401,6 +450,7 @@ class VideoFrameStream:
         self._frame_bytes = self.width * self.height * 3
 
     def _open_ffmpeg(self, ffmpeg_path: str, prefer_16bit_hdr: bool, need_hdr_pipe: bool) -> None:
+        feats = probe_ffmpeg_features(ffmpeg_path)
         cmd = [ffmpeg_path, "-hide_banner", "-loglevel", "error"]
         if self.start_sec > 0:
             cmd += ["-ss", f"{self.start_sec:.3f}"]
@@ -418,12 +468,17 @@ class VideoFrameStream:
             self.raw_pix_fmt = "bgr48le"
             self._frame_bytes = self.width * self.height * 3 * 2
         elif self.info.is_hdr and not prefer_16bit_hdr:
-            # 将 HDR (PQ/HLG) 正确色调映射至 8-bit BT.709 SDR
-            vf_parts.append(
-                "zscale=t=linear:npl=100,format=gbrpf32le,"
-                "zscale=p=bt709,tonemap=hable:desat=0,"
-                "zscale=t=bt709:m=bt709:r=tv,format=bgr24"
-            )
+            # 将 HDR (PQ/HLG) 尽量色调映射至 8-bit BT.709 SDR；若精简构建缺失 zscale 则安全降级
+            if feats["zscale_tonemap"]:
+                vf_parts.append(
+                    "zscale=t=linear:npl=100,format=gbrpf32le,"
+                    "zscale=p=bt709,tonemap=hable:desat=0,"
+                    "zscale=t=bt709:m=bt709:r=tv,format=bgr24"
+                )
+            elif feats["colorspace"]:
+                vf_parts.append("colorspace=all=bt709:iall=bt2020:fast=0,format=bgr24")
+            else:
+                vf_parts.append("format=bgr24")
             self.is_16bit = False
             self.tonemapped_to_sdr = True
             self.raw_pix_fmt = "bgr24"
@@ -436,8 +491,8 @@ class VideoFrameStream:
         if vf_parts:
             cmd += ["-vf", ",".join(vf_parts)]
 
-        cmd += [
-            "-vsync", "cfr",
+        sync_args = ["-fps_mode", "cfr"] if feats["fps_mode"] else ["-vsync", "cfr"]
+        cmd += sync_args + [
             "-f", "rawvideo",
             "-pix_fmt", self.raw_pix_fmt,
             "-an", "-sn", "-dn",
@@ -464,28 +519,65 @@ class VideoFrameStream:
     def estimated_frames(self) -> int:
         return self._target_frames
 
-    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self._cap is not None:
-            if self._target_frames > 0 and self._read_idx >= self._target_frames:
-                return False, None
-            ok, frame = self._cap.read()
-            if not ok or frame is None:
-                return False, None
-            self._read_idx += 1
-            return True, frame
+    def abort(self) -> None:
+        """线程安全地中止流读取：唤醒阻塞中的 FFmpeg 管道并标记中止，不强夺 OpenCV 锁。"""
+        self._aborted.set()
+        proc = self._proc
+        if proc is not None:
+            terminate_process_safely(proc)
 
-        if self._proc is None or self._proc.stdout is None:
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        if self._aborted.is_set():
+            return False, None
+        if self._cap is not None:
+            with self._cap_lock:
+                cap = self._cap
+                if cap is None or self._aborted.is_set():
+                    return False, None
+                if self._target_frames > 0 and self._read_idx >= self._target_frames:
+                    return False, None
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    return False, None
+                self._read_idx += 1
+                return True, frame
+
+        proc = self._proc
+        if proc is None or proc.stdout is None:
             return False, None
 
         buf = bytearray()
         need = self._frame_bytes
         while len(buf) < need:
-            chunk = self._proc.stdout.read(need - len(buf))
+            if self._aborted.is_set():
+                return False, None
+            chunk = proc.stdout.read(need - len(buf))
             if not chunk:
                 break
             buf.extend(chunk)
-        if len(buf) < need:
+
+        if self._aborted.is_set():
             return False, None
+
+        if len(buf) == 0:
+            try:
+                rc = proc.wait(timeout=5.0)
+            except Exception:
+                rc = proc.poll()
+            if rc not in (0, None):
+                err_txt = self._stderr.join(timeout=1.0) if self._stderr else ""
+                raise RuntimeError(f"视频解码进程异常退出 (code={rc}): {err_txt[-400:]}")
+            return False, None
+
+        if len(buf) < need:
+            try:
+                rc = proc.wait(timeout=3.0)
+            except Exception:
+                rc = proc.poll()
+            err_txt = self._stderr.join(timeout=1.0) if self._stderr else ""
+            raise RuntimeError(
+                f"视频解码流意外截断（预期 {need} 字节，实收 {len(buf)} 字节，code={rc}）: {err_txt[-300:]}"
+            )
 
         self._read_idx += 1
         dtype = np.uint16 if self.is_16bit else np.uint8
@@ -493,12 +585,14 @@ class VideoFrameStream:
         return True, arr
 
     def close(self) -> None:
-        if self._cap is not None:
-            try:
-                self._cap.release()
-            except Exception:
-                pass
-            self._cap = None
+        self._aborted.set()
+        with self._cap_lock:
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
         if self._proc is not None:
             terminate_process_safely(self._proc)
             if self._stderr is not None:

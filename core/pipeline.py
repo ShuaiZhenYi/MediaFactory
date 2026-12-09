@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .atomic_io import normalize_path_key
+from .atomic_io import normalize_path_key, release_output_path
 from .enhance_ops import (
     DEFAULT_PHOTO_MODEL,
     DEFAULT_VIDEO_MODEL,
@@ -282,6 +282,7 @@ def execute_pipeline(
     tmp_dir = Path(tempfile.mkdtemp(prefix="mf_chain_"))
     current_input = input_path
     total = len(steps)
+    claimed_final_outputs: List[str] = []
 
     try:
         for idx, step in enumerate(steps):
@@ -329,6 +330,7 @@ def execute_pipeline(
                     suffix="_任务链成品",
                     reserved_paths=reserved_outputs,
                 )
+                claimed_final_outputs.append(step_out)
                 if reserved_outputs is not None:
                     reserved_outputs.add(normalize_path_key(step_out))
 
@@ -366,5 +368,7 @@ def execute_pipeline(
 
         return current_input
     finally:
-        # 彻底清理临时中间产物
+        # 释放任务链成品路径预留并彻底清理临时中间产物
+        for claimed in claimed_final_outputs:
+            release_output_path(claimed)
         shutil.rmtree(tmp_dir, ignore_errors=True)

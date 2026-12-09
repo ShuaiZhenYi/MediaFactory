@@ -288,14 +288,22 @@ def _process_video_ffmpeg_direct(
         cmd += list(enc_info["args"])
         cmd += color_args
 
-        # 音频处理：先按容器确定合法音频编码器，再叠加倍速滤镜，并兼容音轨三态（有/无/未知）
+        # 音频/字幕处理：按容器选择合法编码器，叠加倍速滤镜，兼容音轨三态，且裁剪超长音轨
         fmt_low = options.output_format.lower()
-        audio_allowed = options.audio_mode != "mute" and (info.has_audio or not info.audio_probed)
-        if not audio_allowed:
-            cmd += ["-an"]
+        audio_allowed = options.audio_mode != "mute" and info.audio_state != "absent"
+        has_sub_map = fmt_low == "mkv" and bool(info.has_subtitles)
+        if audio_allowed:
+            cmd += ["-map", "0:v:0", "-map", "0:a?"]
         else:
-            if not info.audio_probed:
-                cmd += ["-map", "0:v:0", "-map", "0:a?"]
+            cmd += ["-map", "0:v:0", "-an"]
+        if has_sub_map:
+            cmd += ["-map", "0:s?", "-c:s", "copy"]
+
+        if options.end_sec <= options.start_sec and info.duration_sec > 0 and info.audio_duration_sec > info.duration_sec + 0.15:
+            out_t_limit = info.duration_sec / max(0.25, float(options.speed_factor))
+            cmd += ["-t", f"{out_t_limit:.3f}"]
+
+        if audio_allowed:
             if fmt_low == "webm":
                 audio_enc_args = ["-c:a", "libopus", "-b:a", "128k"]
             else:
@@ -495,13 +503,24 @@ def _process_video_visual_pipeline(
                     "-r", f"{fps:.6f}",
                     "-i", "-",
                 ]
-                has_audio_map = options.audio_mode != "mute" and (info.has_audio or not info.audio_probed)
-                if has_audio_map:
+                fmt_low = options.output_format.lower()
+                has_audio_map = options.audio_mode != "mute" and info.audio_state != "absent"
+                has_sub_map = fmt_low == "mkv" and bool(info.has_subtitles)
+                need_src_input = has_audio_map or has_sub_map
+                if need_src_input:
                     if options.start_sec > 0:
                         cmd += ["-ss", f"{options.start_sec:.3f}"]
                     if options.end_sec > options.start_sec:
                         cmd += ["-t", f"{options.end_sec - options.start_sec:.3f}"]
-                    cmd += ["-i", input_path, "-map", "0:v:0", "-map", "1:a?"]
+                    else:
+                        vid_dur = (target_frames / fps) if (target_frames > 0 and fps > 0) else (info.video_duration_sec or info.duration_sec)
+                        if vid_dur > 0:
+                            cmd += ["-t", f"{vid_dur:.3f}"]
+                    cmd += ["-i", input_path, "-map", "0:v:0"]
+                    if has_audio_map:
+                        cmd += ["-map", "1:a?"]
+                    if has_sub_map:
+                        cmd += ["-map", "1:s?", "-c:s", "copy"]
 
                 cmd += list(enc["args"])
                 cmd += color_args
@@ -606,14 +625,16 @@ def _process_video_visual_pipeline(
             return engine_tag
         except BaseException:
             stop_reader.set()
+            stream.abort()
             drain_queue(frame_q)
             terminate_process_safely(proc)
             raise
         finally:
             stop_reader.set()
+            stream.abort()
             drain_queue(frame_q)
             if reader_thread.is_alive():
-                reader_thread.join(timeout=2.0)
+                reader_thread.join(timeout=5.0)
             terminate_process_safely(proc)
             if stderr_drainer is not None:
                 stderr_drainer.join(timeout=1.0)

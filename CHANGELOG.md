@@ -39,6 +39,13 @@ All notable changes to **MediaFactory (视界工厂)** are documented in this fi
 - **RGB (`gbr`) 源视频色彩空间与 `hevc_nvenc` HDR10 VUI 元数据透传**：`build_color_metadata_args()` 安全过滤 `gbr`/`rgb`/`unknown` 防止 YUV 硬件编码报错；`adapt_encoder_for_hdr()` 为 `hevc_nvenc` HDR10 输出自动注入 `hevc_metadata` bitstream filter，完整保留 `bt2020nc / bt2020 / smpte2084` 与 10-bit。
 - **OpenCV 5.0 兼容性加固**：在 `core/tracker_crop.py` 与 `core/undistort.py` 增加 `CascadeClassifier` 可用性保护与轻量 YCrCb 肤色轮廓兜底检测，并在 `requirements.txt` 收敛 `opencv-python>=4.10,<5.0`。
 - **英文双语界面完整补全 & 视觉排版优化**：补全 130+ 处缺失词条与动态文案翻译实现全界面零中文残留；微调侧边栏卡片高度、Lensfun 下拉框自适应宽度及进度条对比度。
+- **全面闭环 `main @ 5114809` 复验清单（MF-01～MF-27 与 REG-01～REG-09）**：
+  - **原子发布与进程级预留 (`MF-01`)**：`core/atomic_io.py` 改为不覆盖的排他原子发布（`os.link` + `O_EXCL` 回退），`TaskManager` 与 `execute_pipeline` 共用按文件系统真实大小写规则归一的全局预留表。
+  - **进程清理与解码器健壮性 (`MF-04`/`MF-05`/`MF-06`/`REG-01`/`REG-03`/`REG-04`)**：`terminate_process_safely` 改为先 `terminate/kill` 再关管道；修正 `adapt_encoder_for_hdr` 的 `nvenc_hevc`/`qsv_hevc`/`amf_hevc` 字段名；`VideoFrameStream` 探测支持 `-fps_mode cfr` 与 `zscale` 降级，并对非零退出与半帧截断严格抛 `RuntimeError`。
+  - **队列代次隔离与锁外回调 (`MF-02`/`MF-17`)**：`TaskManager` 引入执行代次隔离防停止后立即重试双执行，外部回调全部移出锁外，后台探测收拢至 4 线程有界池。
+  - **音视频/图像元数据保真 (`MF-09`/`MF-10`/`MF-11`/`REG-06`)**：`probe_media` 优先 `ffprobe` JSON 实现音轨三态（有/无/未知）、字幕与长音轨检测及三段式 VFR 抽样；双输入视频管线裁剪超长音轨并透传 MKV 字幕；16-bit 图像补齐 EXIF 转正，保留 2D 灰度与 ICC/EXIF 透传；去除视频超分固定 30s 编码误杀超时。
+  - **追踪准确与配额 (`MF-18`/`MF-19`/`REG-05`)**：`TrackCropDialog` / `tracker_crop` 按源帧时间戳映射到 CFR 帧序号修复 VFR 锚点错帧；锚点缺失明确抛 `ValueError`；溢出缓存设磁盘配额并补充反向进度回调。
+  - **UI 生命周期、内存预算与契约锁定 (`MF-03`/`MF-13`/`MF-15`/`MF-16`/`MF-20`～`MF-27`/`REG-02`/`REG-07`/`REG-08`/`REG-09`)**：新增 `ui/thread_guard.py` 非阻塞托管运行中 `QThread`；三种画布拖放改为异步目录扫描；批量透视统一归一化坐标并增加构图确认与并发探测；`Perspective` LUT 改用 `float32`、超分队列计入输入+输出真实字节预算并下调条带阈值至 12 MP；ONNX 缓存按真实文件身份与 `mtime_ns` 建键并提供入队前契约校验；`resolve_default_output_dir` 改用唯一临时写探针；`setup_engines.py` 锁定 GeoCalib 不可变 HuggingFace commit SHA；清理 `EnhanceParams` 未消费死字段并补齐 `PipelineDialog` 导入；CI 升级为 Ubuntu + Windows 双平台矩阵并设置超时保护。
 
 ### Performance / 性能优化
 - **DirectML 固定尺寸分块反射填充**：`OnnxSuperResRunner._infer_tile_rgb` 在 DirectML 后端下统一将边缘与小尺寸分块填充至标准 `(tile_h, tile_w)`，消除图像边缘不同尺寸分块触发计算图重编译的卡顿惩罚。

@@ -39,10 +39,12 @@ from core.enhance_ops import (
     enhance_frame_raw_with_engine,
     get_models_for_media,
     is_superres_model_available,
+    validate_onnx_superres_model,
 )
 from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media, extract_video_frame, imread_unicode
 from .i18n import tr_text
 from .interactive_canvas import CompareCanvas
+from .thread_guard import retire_qthread
 
 
 class _AiPreviewWorker(QThread):
@@ -153,16 +155,9 @@ class EnhanceDialog(QDialog):
             if w is not None and w not in workers:
                 workers.append(w)
         self._worker = None
-        for w in workers:
-            if isinstance(w, _AiPreviewWorker):
-                w.cancel_event.set()
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
-                w.wait(30000)
         self._retired_workers.clear()
+        for w in workers:
+            retire_qthread(w, wait_ms=50)
 
     def close(self) -> bool:
         self._shutdown_workers()
@@ -681,6 +676,11 @@ class EnhanceDialog(QDialog):
             QMessageBox.warning(self, "未选择文件", "请先选择或拖入需要增强的图片或视频。")
             return
         params = self.build_params()
+        if params.onnx_model_path:
+            ok_m, msg_m = validate_onnx_superres_model(params.onnx_model_path, scale_factor=params.scale_factor)
+            if not ok_m:
+                QMessageBox.warning(self, tr_text("自定义 ONNX 模型不兼容"), msg_m)
+                return
         label = "AI 照片画质重塑" if self._media_type == "image" else "AI 视频高清增强"
         summary = f"{params.output_format.upper()} · {params.scale_factor:g}x · {params.model_name}"
         self.result_tasks = [(f, label, summary, params, f"_AI增强{params.scale_factor:g}x") for f in self._files]

@@ -426,6 +426,8 @@ ZH_TO_EN: Dict[str, str] = {
     "批量图片并行数:": "Image Workers:",
     "批量视频并行数:": "Video Workers:",
     "保存配置": "Save Settings",
+    "自定义 ONNX 模型不兼容": "Incompatible Custom ONNX Model",
+    "批量透视构图确认": "Confirm Batch Perspective Framing",
 }
 
 

@@ -33,9 +33,10 @@ from core.integrity import (
     verify_superres_model_integrity,
 )
 
+GEOCALIB_HF_COMMIT = "be336ae0c41faa403940fc52e5b95deefcd628cc"
 GEOCALIB_URL = os.environ.get(
     "MEDIAFACTORY_GEOCALIB_URL",
-    "https://huggingface.co/strangelab/geocalib-caliscope-fp16-storage/resolve/main/geocalib_fields.onnx",
+    f"https://huggingface.co/strangelab/geocalib-caliscope-fp16-storage/resolve/{GEOCALIB_HF_COMMIT}/geocalib_fields.onnx",
 )
 
 SUPERRES_BASE_URL = os.environ.get(

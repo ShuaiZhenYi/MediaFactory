@@ -35,7 +35,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.enhance_ops import EnhanceParams
 from core.hardware import HardwareSettings
+from core.image_ops import ImageProcessOptions
 from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media
 from core.pipeline import (
     STEP_META,
@@ -49,6 +51,7 @@ from .drop_helpers import DropListWidget
 from .enhance_dialog import EnhanceDialog
 from .perspective_dialog import PerspectiveDialog
 from .track_crop_dialog import TrackCropDialog
+from .thread_guard import retire_qthread
 from .undistort_dialog import UndistortDialog
 
 
@@ -611,16 +614,13 @@ class PipelineDialog(QDialog):
     def _shutdown_worker(self) -> None:
         self._closing = True
         w = self._worker
+        self._worker = None
         if w is not None:
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
+            def _cancel() -> None:
                 w.cancel_event.set()
                 w.supply_confirm_result(None)
-                w.wait(8000)
-            self._worker = None
+
+            retire_qthread(w, cancel_fn=_cancel, wait_ms=50)
 
     def done(self, result: int) -> None:
         self._shutdown_worker()

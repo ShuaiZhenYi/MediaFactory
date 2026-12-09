@@ -61,9 +61,8 @@ def resolve_default_output_dir() -> Path:
     for cand in candidates:
         try:
             cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / ".mf_write_probe"
-            probe.write_bytes(b"")
-            probe.unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(dir=str(cand), prefix=".mf_write_probe_", delete=True):
+                pass
             return cand
         except OSError:
             continue

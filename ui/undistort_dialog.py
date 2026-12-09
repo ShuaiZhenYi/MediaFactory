@@ -53,6 +53,7 @@ from core.undistort import (
 from core.video_ops import VideoProcessOptions
 from .crop_origin_widget import CropOriginWidget
 from .interactive_canvas import CompareCanvas
+from .thread_guard import retire_qthread
 
 
 class _DiagnosisWorker(QThread):
@@ -752,19 +753,7 @@ class UndistortDialog(QDialog):
     # ---------- 后台线程安全生命周期管理 ----------
 
     def _retire_worker(self, worker: Optional[QThread]) -> None:
-        if worker is None:
-            return
-        try:
-            worker.disconnect()
-        except Exception:
-            pass
-        if worker.isRunning():
-            worker.requestInterruption()
-            if worker not in self._retired_workers:
-                self._retired_workers.append(worker)
-                worker.finished.connect(lambda w=worker: self._cleanup_retired_worker(w))
-        else:
-            worker.deleteLater()
+        retire_qthread(worker, wait_ms=30)
 
     def _cleanup_retired_worker(self, worker: QThread) -> None:
         if worker in self._retired_workers:
@@ -780,16 +769,9 @@ class UndistortDialog(QDialog):
                 workers.append(w)
         self._worker = None
         self._up_worker = None
-        for w in workers:
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
-                w.requestInterruption()
-                w.quit()
-                w.wait(5000)
         self._retired_workers.clear()
+        for w in workers:
+            retire_qthread(w, wait_ms=50)
 
     def close(self) -> bool:
         self._shutdown_all_workers()

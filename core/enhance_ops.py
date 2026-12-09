@@ -32,7 +32,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .atomic_io import staged_output_path
+from .atomic_io import normalize_path_key, staged_output_path
 from .hardware import (
     CREATE_NO_WINDOW,
     HardwareSettings,
@@ -190,13 +190,6 @@ class EnhanceParams:
     gpu_id: int = 0
     # 可选：导入自定义本地 .onnx 超分模型
     onnx_model_path: str = ""
-    # 兼容旧任务链字段（保留默认值防历史序列化报错）
-    preset: str = "balanced"
-    denoise_strength: float = 0.0
-    sharpen_strength: float = 0.0
-    sharpen_threshold: int = 16
-    clarity_strength: float = 0.0
-    vibrance: float = 1.0
     # 输出配置
     output_format: str = "png"
     image_quality: int = 95
@@ -205,25 +198,17 @@ class EnhanceParams:
     audio_mode: str = "copy"
 
 
-ENHANCE_PRESETS: Dict[str, Dict[str, float]] = {
-    "balanced": {"scale_factor": 2.0, "ai_blend": 1.0, "artifact_guard": 0.65},
-    "document": {"scale_factor": 2.0, "ai_blend": 1.0, "artifact_guard": 0.50},
-    "denoise_video": {"scale_factor": 2.0, "ai_blend": 0.95, "artifact_guard": 0.70},
-    "portrait": {"scale_factor": 2.0, "ai_blend": 0.90, "artifact_guard": 0.75},
-}
-
-
 def _static_positive_int(dim: object) -> Optional[int]:
     if isinstance(dim, int) and dim > 0:
         return int(dim)
     return None
 
 
-_ONNX_RUNNER_CACHE: Dict[str, "OnnxSuperResRunner"] = {}
+_ONNX_RUNNER_CACHE: Dict[Tuple[object, ...], "OnnxSuperResRunner"] = {}
 _ONNX_CACHE_LOCK = threading.Lock()
 # 目标输出总像素安全上限（采用目标分辨率分块累加 + 大图行条带归约，140 MP 仅需约 420 MB uint8 内存）
 MAX_ONNX_OUTPUT_PIXELS = 140_000_000
-STRIP_REDUCE_THRESHOLD_PIXELS = 24_000_000  # 超过 24 MP 自动启用行条带归约，省 75%~90% 峰值内存
+STRIP_REDUCE_THRESHOLD_PIXELS = 12_000_000  # 超过 12 MP 自动启用行条带归约，严控高分辨率+并发峰值内存
 
 
 def get_cached_onnx_runner(
@@ -231,11 +216,21 @@ def get_cached_onnx_runner(
     verify_builtin: bool = False,
     known_scale: Optional[int] = None,
 ) -> "OnnxSuperResRunner":
-    """按模型路径线程安全复用 ONNX Runtime Session，避免批量任务反复加载模型。"""
+    """按文件真实大小写身份、设备/inode、大小及修改时间纳秒级精确缓存 ONNX Session（替换模型立即生效）。"""
     p = Path(model_path).resolve()
     if verify_builtin:
         verify_superres_model_integrity(p, raise_on_error=True)
-    key = str(p).lower()
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到 ONNX 超分模型文件: {p}")
+    st = p.stat()
+    key: Tuple[object, ...] = (
+        normalize_path_key(p),
+        int(getattr(st, "st_dev", 0)),
+        int(getattr(st, "st_ino", 0)),
+        int(st.st_size),
+        int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+        int(known_scale) if known_scale is not None else None,
+    )
     with _ONNX_CACHE_LOCK:
         cached = _ONNX_RUNNER_CACHE.get(key)
         if cached is not None:
@@ -243,6 +238,33 @@ def get_cached_onnx_runner(
         runner = OnnxSuperResRunner(str(p), known_scale=known_scale)
         _ONNX_RUNNER_CACHE[key] = runner
         return runner
+
+
+def validate_onnx_superres_model(
+    model_path: str,
+    scale_factor: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """入队/运行前契约校验：提前拒绝多输入模型、非 4D 张量、非 RGB 通道或无效固定尺寸/倍率模型。"""
+    p = Path(str(model_path).strip())
+    if not str(model_path).strip():
+        return False, "请先选择自定义 .onnx 模型文件。"
+    if not p.is_file() or p.suffix.lower() != ".onnx":
+        return False, f"无效的自定义 ONNX 模型路径: {p}"
+    try:
+        runner = get_cached_onnx_runner(str(p), verify_builtin=False)
+        fixed_txt = (
+            f"固定块 {runner.fixed_w}×{runner.fixed_h}"
+            if (runner.fixed_w or runner.fixed_h)
+            else "动态尺寸"
+        )
+        if scale_factor is not None and float(scale_factor) > float(runner.model_scale) * 2.0 + 0.5:
+            return (
+                True,
+                f"模型契约有效（{runner.layout} / {fixed_txt} / 模型原生 {runner.model_scale}x · {runner.provider_label}），注意目标倍率 {scale_factor:g}x 远高于原生倍率。",
+            )
+        return True, f"模型校验通过：{runner.layout} · {fixed_txt} · 原生 {runner.model_scale}x · {runner.provider_label}"
+    except Exception as exc:
+        return False, str(exc)
 
 
 class OnnxSuperResRunner:
@@ -867,11 +889,11 @@ def compute_adaptive_enhance_batch_size(
     src_h: int,
     out_w: int,
     out_h: int,
-    mem_budget_bytes: int = 128 * 1024 * 1024,
+    mem_budget_bytes: int = 192 * 1024 * 1024,
 ) -> int:
-    """根据分辨率与内存预算动态计算异步帧队列深度，严控 4K 长视频内存峰值。"""
-    frame_bytes = max(1, int(src_w) * int(src_h) * 3)
-    by_mem = mem_budget_bytes // frame_bytes
+    """按队列同时驻留的输入帧+输出帧真实总字节数动态计算队列深度，严控 4K/8K 内存峰值。"""
+    pair_bytes = max(1, (int(src_w) * int(src_h) + int(out_w) * int(out_h)) * 3)
+    by_mem = mem_budget_bytes // pair_bytes
     return int(max(2, min(12, by_mem)))
 
 
@@ -916,6 +938,7 @@ def process_video_enhance(
         out_q: "queue.Queue[Optional[Tuple[np.ndarray, Optional[np.ndarray]]]]" = queue.Queue(maxsize=out_q_depth)
         stop_event = threading.Event()
         err_lock = threading.Lock()
+        reader_err: List[BaseException] = []
         worker_err: List[BaseException] = []
         read_count = [0]
         encoded_count = [0]
@@ -934,7 +957,7 @@ def process_video_enhance(
                         break
             except BaseException as exc:
                 with err_lock:
-                    worker_err.append(exc)
+                    reader_err.append(exc)
                 stop_event.set()
             finally:
                 put_with_abort(frame_q, None, _is_aborted)
@@ -1004,9 +1027,18 @@ def process_video_enhance(
                     "-r", f"{fps:.6f}",
                     "-i", "-",
                 ]
-                has_audio = params.audio_mode != "mute" and (info.has_audio or not info.audio_probed)
-                if has_audio:
-                    cmd += ["-i", input_path, "-map", "0:v:0", "-map", "1:a?"]
+                fmt_low = params.output_format.lower()
+                has_audio = params.audio_mode != "mute" and info.audio_state != "absent"
+                has_subs = fmt_low == "mkv" and bool(info.has_subtitles)
+                if has_audio or has_subs:
+                    expected_dur = (total_frames / fps) if (total_frames > 0 and fps > 0) else info.duration_sec
+                    if expected_dur > 0:
+                        cmd += ["-t", f"{expected_dur:.3f}"]
+                    cmd += ["-i", input_path, "-map", "0:v:0"]
+                    if has_audio:
+                        cmd += ["-map", "1:a?"]
+                    if has_subs:
+                        cmd += ["-map", "1:s?", "-c:s", "copy"]
                 cmd += list(enc["args"])
                 cmd += color_args
                 if has_audio:
@@ -1064,20 +1096,14 @@ def process_video_enhance(
 
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("任务已取消")
+                if reader_err:
+                    raise reader_err[0]
                 if worker_err:
                     # 若写入端报管道错，先等 FFmpeg 退出并提取明确 stderr
-                    try:
-                        if proc.stdin is not None and not proc.stdin.closed:
-                            proc.stdin.close()
-                    except Exception:
-                        pass
-                    try:
-                        rc_err = proc.wait(timeout=5.0)
-                    except Exception:
-                        terminate_process_safely(proc)
-                        rc_err = -1
+                    terminate_process_safely(proc)
                     stderr_msg_err = stderr_drainer.join(timeout=2.0) if stderr_drainer else ""
-                    if rc_err != 0 and stderr_msg_err:
+                    rc_err = proc.poll() if proc is not None else -1
+                    if rc_err not in (0, None) and stderr_msg_err:
                         raise RuntimeError(f"AI 增强视频编码失败 (code={rc_err}): {stderr_msg_err[-400:]}")
                     raise worker_err[0]
 
@@ -1103,16 +1129,18 @@ def process_video_enhance(
                 return engine_tag
         except BaseException:
             stop_event.set()
+            stream.abort()
             drain_queue(frame_q)
             drain_queue(out_q)
             terminate_process_safely(proc)
             raise
         finally:
             stop_event.set()
+            stream.abort()
             drain_queue(frame_q)
             drain_queue(out_q)
             if reader_thread.is_alive():
-                reader_thread.join(timeout=3.0)
+                reader_thread.join(timeout=5.0)
             if writer_thread is not None and writer_thread.is_alive():
                 writer_thread.join(timeout=3.0)
             terminate_process_safely(proc)
