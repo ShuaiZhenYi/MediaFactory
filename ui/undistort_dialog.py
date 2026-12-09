@@ -319,6 +319,8 @@ class UndistortDialog(QDialog):
         lf_pick_row = QHBoxLayout()
         self.lf_combo = QComboBox()
         self.lf_combo.setMinimumWidth(140)
+        self.lf_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.lf_combo.setMinimumContentsLength(14)
         btn_lf_apply = QPushButton("套用")
         btn_lf_apply.setObjectName("PrimaryBtn")
         btn_lf_apply.clicked.connect(self._apply_selected_lensfun)

@@ -81,7 +81,7 @@ ZH_TO_EN: Dict[str, str] = {
     "跟随剪切": "Follow Crop",
     "目标锁定 · 云台防抖 · 出画重捕": "Track · Gimbal · Re-Acquire",
     "画质增强": "AI Enhance",
-    "DAT-2 照片旗舰 / SPAN 视频超清": "DAT-2 Photo / SPAN Video Super-Res",
+    "DAT-2 照片旗舰 / SPAN 视频超清": "DAT-2 Photo / SPAN Video SR",
     "平坦区防假纹保护:": "Artifact Guard:",
     "AI 重建融合强度:": "AI Blend:",
     "运行真实 AI 对比预览": "Run AI Preview",
@@ -97,6 +97,7 @@ ZH_TO_EN: Dict[str, str] = {
     "视频转 GIF": "Video to GIF",
     "自适应调色板高清动图": "Adaptive palette GIF",
     "提取音频": "Extract Audio",
+    "留空默认使用上方内置新一代照片 / 视频 ONNX 模型": "Leave blank to use built-in ONNX model above",
     "拖入图片或视频开始处理": "Drop images or videos here to start",
     "支持多文件批量队列、多步任务链编排，或从左侧选择专业工具": "Batch queue, multi-step pipelines, or pick a tool from the sidebar",
     "四点拉平": "Perspective",
@@ -292,7 +293,215 @@ ZH_TO_EN: Dict[str, str] = {
     "矫正后 · 去畸变": "After",
     "原图": "Before",
     "增强后": "Enhanced",
+    # --- 补充全工作台英文翻译（消除英文模式中文残留） ---
+    "复位缩放 (100%)": "Reset Zoom (100%)",
+    "浏览...": "Browse...",
+    "当前模式：照片画质优化（DAT-2 / RealPLKSR 最高画质优先）": "Mode: Photo Quality (DAT-2 / RealPLKSR)",
+    "当前模式：视频画质优化（SPAN 高速均衡，兼顾清晰度与导出时间）": "Mode: Video Super-Res (Balanced SPAN)",
+    "[推荐] 旗舰照片重塑 (Nomos2 HQ · DAT-2 Transformer)": "[Rec] Flagship Photo (Nomos2 HQ · DAT-2)",
+    "[推荐] 高速照片精修 (PurePhoto · RealPLKSR)": "[Rec] Fast Photo (PurePhoto · RealPLKSR)",
+    "[推荐] 网图 / 压图专修 (RealWebPhoto v4 · DAT-2)": "[Rec] Web Photo Fix (RealWebPhoto v4 · DAT-2)",
+    "[跨类可选] 视频均衡高清 (Nomos8k · SPAN NTIRE24)": "[Cross] Video Balanced (Nomos8k · SPAN)",
+    "[跨类可选] 长视频极速 2x (SPAN 2x-ch48)": "[Cross] Fast 2x Video (SPAN 2x-ch48)",
+    "[跨类可选] 文字 / PPT / 线条清晰化 (ClearReality · SPAN)": "[Cross] Text / PPT / Lines (ClearReality · SPAN)",
+    "[推荐] 视频均衡高清 (Nomos8k · SPAN NTIRE24)": "[Rec] Video Balanced (Nomos8k · SPAN)",
+    "[推荐] 长视频极速 2x (SPAN 2x-ch48)": "[Rec] Fast 2x Video (SPAN 2x-ch48)",
+    "[推荐] 文字 / PPT / 线条清晰化 (ClearReality · SPAN)": "[Rec] Text / PPT / Lines (ClearReality · SPAN)",
+    "[跨类可选] 旗舰照片重塑 (Nomos2 HQ · DAT-2 Transformer)": "[Cross] Flagship Photo (Nomos2 HQ · DAT-2)",
+    "[跨类可选] 高速照片精修 (PurePhoto · RealPLKSR)": "[Cross] Fast Photo (PurePhoto · RealPLKSR)",
+    "[跨类可选] 网图 / 压图专修 (RealWebPhoto v4 · DAT-2)": "[Cross] Web Photo Fix (RealWebPhoto v4 · DAT-2)",
+    "2024–2025 双聚合 Transformer，毛发、纹理与光影最接近实拍（首次加载需编译计算图约 30~60s）": "2024-2025 Dual-Aggregation Transformer for natural textures (~30-60s first-run graph compile)",
+    "2025 大卷积核实拍架构，冷启动仅 <1s 且快约 5 倍，质感锐利干净，适合日常修图与批量导出": "2025 RealPLKSR large-kernel photo model (<1s cold start, ~5x faster, ideal for batch)",
+    "专治微信传输、网页二次压缩导致的模糊与块状伪影（首次加载需编译计算图约 30~60s）": "Fixes heavy web/chat JPEG compression artifacts (~30-60s first-run graph compile)",
+    "NTIRE 2024 冠军轻量化架构（仅 1.7 MB），实拍视频清晰自然、速度快且不起假纹": "NTIRE 2024 winning lightweight SPAN (1.7 MB): clean, fast, artifact-free video SR",
+    "原生 2x 极速轻量化模型（仅 1.66 MB），720p→1440p / 1080p→4K 吞吐最高且零假纹": "Native 2x ultra-fast SPAN (1.66 MB): highest throughput for 720p/1080p upscaling",
+    "轻量高速 SPAN 架构，专为板书、PPT、录屏界面与清晰线条优化，边缘干净利落": "Lightweight SPAN tuned for blackboards, slides, screen recordings, and crisp lines",
+    "1.0x 原分辨率 AI 超采样修复（不改尺寸，画质重塑）": "1.0x Native Res AI Restoration (Same Size)",
+    "2.0x 双倍分辨率（如 720p→1440p / 1080p→4K）": "2.0x Upscale (720p->1440p / 1080p->4K)",
+    "3.0x 三倍超清放大": "3.0x Super-Resolution",
+    "4.0x 四倍极限超清放大": "4.0x Ultra Super-Resolution",
+    "⏳ GeoCalib AI + Lensfun 正在联合标定镜头...": "⏳ Calibrating lens with GeoCalib AI + Lensfun...",
+    "正在分析语义重力场、真实焦距 FOV 与镜头畸变（视频自动多帧投票），请稍候...": "Analyzing semantic gravity field, focal FOV & distortion (multi-frame voting for video)...",
+    "重置角点": "Reset Corners",
+    "视频预览帧位置:": "Video Preview Frame:",
+    "输出比例:": "Aspect Ratio:",
+    "智能估算真实比例（推荐，防拉扁）": "Smart Aspect Estimation (Recommended)",
+    "按选中边长自然比例": "Natural Edge Aspect",
+    "16:9 宽屏 / 黑板横幅": "16:9 Widescreen / Board",
+    "4:3 标准投影 / 白板": "4:3 Standard / Whiteboard",
+    "A4 横向文档": "A4 Landscape",
+    "A4 纵向文档": "A4 Portrait",
+    "自定义像素尺寸": "Custom Resolution",
+    "自定义宽高:": "Custom Size:",
+    "板书画质增强:": "Board Enhancement:",
+    "保持原色（最自然）": "Original Color (Natural)",
+    "黑板粉笔字增强（抑反光+锐化）": "Blackboard Chalk Enhance",
+    "白板/纸质文档漂白（去阴影）": "Whiteboard / Doc Bleaching",
+    "PPT / 投影清晰度锐化": "PPT / Projection Sharpen",
+    "时间轴:": "Timeline:",
+    "📌 记录当前帧为纠偏关键帧": "📌 Add Keyframe Here",
+    "MP4 (硬件加速 H.264)": "MP4 (HW H.264)",
+    "MKV (硬件加速 H.264)": "MKV (HW H.264)",
+    "MOV (硬件加速 H.264)": "MOV (HW H.264)",
+    "请在左侧画面上直接按住左键拉框，选中你要跟随的人物或物品。": "Drag on the left canvas to box the subject you want to follow.",
+    "步骤 1 / 2：自动识别并去除广角镜头畸变 → 随后进入四点黑板拉平": "Step 1 / 2: Auto remove wide-angle distortion -> then 4-point flatten",
+    "最终拍平预览": "Final Rectified Preview",
+    "预览区": "Preview",
+    "第 2 步：黑板拍平与输出设置": "Step 2: Perspective Flatten & Export",
+    "✨ 自动找四边角点": "✨ Auto Detect Corners",
+    "智能估算真实比例": "Smart Aspect Estimation",
+    "按边长自然比例": "Natural Edge Aspect",
+    "16:9 宽屏": "16:9 Widescreen",
+    "4:3 标准": "4:3 Standard",
+    "A4 横向": "A4 Landscape",
+    "板书增强:": "Board Enhance:",
+    "黑板粉笔字增强": "Blackboard Chalk Enhance",
+    "白板/文档去阴影漂白": "Whiteboard / Doc Bleach",
+    "保持原色": "Original Color",
+    "清晰度锐化": "Sharpen",
+    "第 1 步：智能去畸变参数": "Step 1: Smart Undistort Settings",
+    "⏳ 正在智能诊断镜头畸变...": "⏳ Diagnosing lens distortion...",
+    "自动裁切边缘黑角": "Auto-crop black borders",
+    "💡 技术亮点：两步完成后，引擎会把「去畸变」和「透视拉平」合并成单次像素重映射（Combined LUT），避免二次模糊，文字更清晰、视频处理提速近 2 倍！": "💡 Combined LUT merges undistort and perspective warp into one remap pass for sharper text and ~2x faster video.",
+    "← 返回第 1 步（调去畸变）": "← Back to Step 1 (Undistort)",
+    "下一步：四点拉平黑板 →": "Next: 4-Point Flatten →",
+    "▶ 立即执行融合渲染": "▶ Run Combined Render",
+    "待处理图片列表:": "Images Queue:",
+    "+ 添加图片": "+ Add Images",
+    "格式与压缩": "Format & Compression",
+    "图像质量:": "Image Quality:",
+    "尺寸缩放:": "Resize Mode:",
+    "保持原分辨率": "Keep Original Resolution",
+    "按百分比缩放": "Scale by Percentage",
+    "限制最长边像素": "Max Long Edge",
+    "自定义宽高": "Custom Width / Height",
+    "缩放比例:": "Scale %:",
+    "最长边限制:": "Max Edge:",
+    "自定义尺寸:": "Custom Size:",
+    "旋转与画质调色": "Rotate & Color Grading",
+    "旋转:": "Rotate:",
+    "不旋转": "None",
+    "顺时针 90°": "Rotate 90° CW",
+    "旋转 180°": "Rotate 180°",
+    "逆时针 90°": "Rotate 90° CCW",
+    "翻转/色彩:": "Flip / Color:",
+    "水平镜像": "Flip Horizontal",
+    "垂直翻转": "Flip Vertical",
+    "黑白灰度": "Grayscale",
+    "亮度 (-80~80):": "Brightness (-80~80):",
+    "对比度 (1.0=原图):": "Contrast (1.0=Orig):",
+    "清晰度锐化:": "Sharpen:",
+    "文档/板书增强:": "Board Enhance:",
+    "无专项增强": "None",
+    "▶ 立即转换": "▶ Convert Now",
+    "待处理视频列表:": "Videos Queue:",
+    "+ 添加视频": "+ Add Videos",
+    "输出与编码参数": "Output & Codec Settings",
+    "视频编码器:": "Video Codec:",
+    "H.264（兼容性最强 · NVENC/QSV 极速）": "H.264 (Best Compatibility · HW Fast)",
+    "H.265 / HEVC（体积小画质高 · 硬件加速）": "H.265 / HEVC (Compact & Sharp · HW)",
+    "AV1（新一代极限压缩 · RTX 40/50 硬编）": "AV1 (Next-Gen Compression · HW)",
+    "压缩质量 CRF:": "Quality CRF:",
+    "目标分辨率:": "Target Resolution:",
+    "1080p 全高清": "1080p Full HD",
+    "720p 高清": "720p HD",
+    "480p 轻量": "480p Lite",
+    "播放倍速:": "Playback Speed:",
+    "音频策略:": "Audio Mode:",
+    "无损直通原音轨（最快）": "Stream Copy Audio (Fastest)",
+    "重新编码 AAC 192k": "Re-encode AAC 192k",
+    "静音（去除音轨）": "Mute (No Audio)",
+    "可选：片段时间裁剪（单位：秒，结束填 0 表示到结尾）": "Optional: Trim Range (seconds, 0 end = full length)",
+    "开始时间:": "Start Time:",
+    "结束时间:": "End Time:",
+    "▶ 立即开始": "▶ Start Now",
+    "已探测到的本机硬件能力": "Detected Hardware Capabilities",
+    "调度与加速策略": "Acceleration & Concurrency",
+    "视频编码引擎:": "Video Encoder:",
+    "自动选择最优硬件引擎（推荐）": "Auto Best Hardware Backend (Rec)",
+    "强制 NVIDIA NVENC GPU 编码": "Force NVIDIA NVENC GPU",
+    "纯 CPU 多核软件编码 (x264/x265)": "CPU Multi-Core Software (x264/x265)",
+    "开启 OpenCV OpenCL GPU 加速（加速去畸变/透视重映射）": "Enable OpenCV OpenCL GPU (Undistort / Warp)",
+    "开启 CUDA 硬件视频解码（支持常规转码极速通道）": "Enable CUDA Hardware Video Decode",
+    "批量图片并行数:": "Image Workers:",
+    "批量视频并行数:": "Video Workers:",
+    "保存配置": "Save Settings",
 }
+
+
+def _translate_dynamic(text: str) -> Optional[str]:
+    """匹配含动态数值/文件名的中文状态文案。"""
+    m = re.fullmatch(r"队列\s*(\d+)\s*项", text)
+    if m:
+        return f"Queue: {m.group(1)}"
+    m = re.fullmatch(r"第\s*(\d+)\s*步", text)
+    if m:
+        return f"Step {m.group(1)}"
+    m = re.fullmatch(r"预计输出分辨率:\s*(.+)", text)
+    if m:
+        return f"Est. Output: {m.group(1)}"
+    m = re.fullmatch(r"(\d+)\s*/\s*(\d+)\s*帧", text)
+    if m:
+        return f"{m.group(1)} / {m.group(2)} frames"
+    m = re.fullmatch(r"新一代 ONNX AI 引擎已就绪（(\d+/\d+) 模型）", text)
+    if m:
+        return f"Next-Gen ONNX AI Ready ({m.group(1)} models)"
+    if text.startswith("推理后端："):
+        lines = text.splitlines()
+        backend = lines[0].replace("推理后端：", "Backend: ", 1)
+        backend = backend.replace("Windows DirectML GPU 加速", "Windows DirectML GPU")
+        backend = backend.replace("NVIDIA CUDA GPU 加速", "NVIDIA CUDA GPU")
+        backend = backend.replace("CPU 多核模式（安装 onnxruntime-directml 可开启全系 GPU 加速）", "CPU Multi-core (install onnxruntime-directml for GPU)")
+        out_lines = [backend]
+        for ln in lines[1:]:
+            if "照片轨" in ln:
+                out_lines.append("Photo track (DAT-2 / RealPLKSR) for crisp detail; Video track (SPAN) for fast artifact-guarded SR.")
+            elif "纯 CPU 模式" in ln:
+                out_lines.append("Tip: CPU mode defaults to fast RealPLKSR; install onnxruntime-directml for GPU acceleration.")
+            else:
+                out_lines.append(ln)
+        return "\n".join(out_lines)
+    if text.startswith("正在运行新一代 ONNX 模型"):
+        m2 = re.match(r"正在运行新一代 ONNX 模型 \(([^)]+)\) 生成 (.+)\.\.\.", text)
+        if m2:
+            reg = m2.group(2).replace("1:1 原始细节切片", "1:1 Native Crop").replace("原图", "orig").replace("整图缩放预览", "Full Fit").replace("1:1 原始全图", "1:1 Full")
+            return f"Running ONNX model ({m2.group(1)}) for {reg}..."
+    if text.startswith("正在加载并编译 DAT-2 模型"):
+        m2 = re.match(r"正在加载并编译 DAT-2 模型 \(([^)]+)\).*", text)
+        if m2:
+            return f"Compiling DAT-2 graph ({m2.group(1)}, ~30-60s on first load)..."
+    if text.startswith("✨ 已自动锁定画面主角："):
+        m2 = re.match(r"✨ 已自动锁定画面主角：([^（]+)（也可以直接用鼠标重新拉框选任意物品）", text)
+        if m2:
+            src_tag = (
+                m2.group(1)
+                .replace("检测到人物(人脸)", "Person (Face)")
+                .replace("检测到人物(全身)", "Person (Full Body)")
+                .replace("检测到人物(轮廓估计)", "Subject (Contour)")
+            )
+            return f"✨ Auto-locked subject: {src_tag} (drag to redraw any box)"
+    if "1:1 原始细节切片" in text or "整图缩放预览" in text or "1:1 原始全图" in text or "成品输出" in text:
+        out_t = text
+        out_t = out_t.replace("预览完成", "Preview Done").replace("预览", "Preview")
+        out_t = out_t.replace("1:1 原始细节切片", "1:1 Native Crop").replace("1:1 原始全图", "1:1 Full Frame")
+        out_t = out_t.replace("整图缩放预览", "Full Fit Preview").replace("原图", "orig")
+        out_t = out_t.replace("成品输出", "Output").replace("已实时更新防假纹", "Guard").replace("融合", "Blend")
+        return out_t
+    if "• CPU：" in text:
+        out_lines = []
+        for ln in text.splitlines():
+            ln2 = ln
+            ln2 = re.sub(r"• CPU：物理 (\d+) 核 / 逻辑 (\d+) 线程", r"• CPU: \1 Physical / \2 Logical Threads", ln2)
+            ln2 = ln2.replace("• GPU：", "• GPU: ").replace("未检测到独立显卡", "No discrete GPU")
+            ln2 = ln2.replace("• NVIDIA NVENC 硬件编码：", "• NVIDIA NVENC: ")
+            ln2 = ln2.replace("• Intel QSV / AMD AMF：未启用（已优先 NVENC）", "• Intel QSV / AMD AMF: Standby (NVENC preferred)")
+            ln2 = ln2.replace("• Intel QSV 硬件编码：", "• Intel QSV: ").replace("• AMD AMF 硬件编码：", "• AMD AMF: ")
+            ln2 = ln2.replace("• OpenCV OpenCL GPU 图像加速：已就绪", "• OpenCV OpenCL GPU: Ready")
+            ln2 = ln2.replace("• OpenCV OpenCL GPU 图像加速：不可用", "• OpenCV OpenCL GPU: Unavailable")
+            ln2 = ln2.replace("不可用", "Unavailable")
+            out_lines.append(ln2)
+        return "\n".join(out_lines)
+    return None
 
 
 def tr_text(text: str) -> str:
@@ -302,13 +511,10 @@ def tr_text(text: str) -> str:
     if text in ZH_TO_EN:
         return ZH_TO_EN[text]
 
-    # 动态模式匹配（如队列数、步骤号、+ 追加按钮）
-    m = re.fullmatch(r"队列\s*(\d+)\s*项", text)
-    if m:
-        return f"Queue: {m.group(1)}"
-    m = re.fullmatch(r"第\s*(\d+)\s*步", text)
-    if m:
-        return f"Step {m.group(1)}"
+    dyn = _translate_dynamic(text)
+    if dyn is not None:
+        return dyn
+
     if text.startswith("▾  ") or text.startswith("▸  "):
         prefix, body = text[:3], text[3:]
         return prefix + tr_text(body)

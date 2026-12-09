@@ -588,6 +588,74 @@ class TestRoadmapFixes(unittest.TestCase):
         dlg.close()
         app.processEvents()
 
+    def test_pr_review_fixes_and_perf_optimizations(self) -> None:
+        """回归验证：WebM 跨容器编解码协同、gbr 色彩过滤、HDR10 NVENC VUI、LUT 调色及缺失级联分类器兼容。"""
+        from core.enhance_ops import process_video_enhance
+        from core.hardware import HardwareCapabilities
+        from core.media_info import MediaInfo
+        from core.tracker_crop import detect_subject_boxes
+        from core.video_io import adapt_encoder_for_hdr, build_color_metadata_args, resolve_container_video_codec
+
+        # 1. WebM 容器自动对齐 VP9 + libopus
+        self.assertEqual(resolve_container_video_codec("webm", "h264"), "vp9")
+        self.assertEqual(resolve_container_video_codec("webm", "av1"), "av1")
+        self.assertEqual(resolve_container_video_codec("mp4", "h264"), "h264")
+
+        # 2. build_color_metadata_args 过滤 RGB/gbr 与 unknown
+        rgb_info = MediaInfo(path="a.mkv", media_type="video", color_space="gbr", color_primaries="unknown", color_trc="reserved")
+        args_rgb = build_color_metadata_args(rgb_info, preserve_hdr=False)
+        self.assertNotIn("gbr", args_rgb)
+        self.assertNotIn("unknown", args_rgb)
+        self.assertNotIn("reserved", args_rgb)
+        self.assertIn("bt709", args_rgb)
+
+        # 3. HDR10 hevc_nvenc 注入 hevc_metadata VUI 参数
+        hdr_info = MediaInfo(
+            path="hdr.mp4", media_type="video", is_10bit=True, is_hdr=True,
+            color_space="bt2020nc", color_primaries="bt2020", color_trc="smpte2084",
+        )
+        fake_caps = HardwareCapabilities(nvenc_h264=True, nvenc_hevc=True)
+        enc_hdr = adapt_encoder_for_hdr(
+            "hevc", hdr_info, preserve_hdr=True, caps=fake_caps,
+            hw_settings=HardwareSettings(preferred_backend="auto"), quality_crf=20,
+        )
+        self.assertEqual(enc_hdr["encoder"], "hevc_nvenc")
+        self.assertIn("-bsf:v", enc_hdr["args"])
+        self.assertTrue(any("hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9" in a for a in enc_hdr["args"]))
+
+        # 4. 视频超分导出 WebM（使用默认 video_codec='h264' 不再抛出 OSError(22)）
+        src_vid = self.tmp_path / "src_webm.mp4"
+        _make_video(src_vid, dur_sec=0.3, fps=10, audio_sec=0.3)
+        out_webm = self.tmp_path / "enh_out.webm"
+        good_onnx = self.tmp_path / "fixed32_webm_x2.onnx"
+        _make_fixed_onnx_x2(good_onnx, size=32, multi_input=False)
+        eng_w = process_video_enhance(
+            str(src_vid), str(out_webm),
+            EnhanceParams(onnx_model_path=str(good_onnx), scale_factor=2.0, output_format="webm", video_codec="h264"),
+            HW_CPU,
+        )
+        self.assertTrue(out_webm.is_file() and out_webm.stat().st_size > 500)
+        self.assertTrue("VP9" in eng_w or "AV1" in eng_w or "vp9" in eng_w.lower())
+
+        # 5. cv2.LUT 亮度/对比度与 float32 数学等价且无负亮度反折
+        sample = np.array([[[0, 15, 250], [100, 150, 200]]], dtype=np.uint8)
+        res_neg = _apply_transform_and_color(sample, ImageProcessOptions(brightness=-40, contrast=1.2))
+        expected = np.clip(sample.astype(np.float32) * 1.2 - 40.0, 0.0, 255.0).astype(np.uint8)
+        self.assertTrue(np.array_equal(res_neg, expected))
+
+        # 6. 模拟 OpenCV 5.0 缺失 CascadeClassifier 时不抛异常
+        portrait_mock = np.full((120, 100, 3), 20, dtype=np.uint8)
+        with mock.patch.object(cv2, "CascadeClassifier", create=True, side_effect=AttributeError("removed")):
+            with mock.patch("core.tracker_crop.hasattr", side_effect=lambda obj, name: False if (obj is cv2 and name == "CascadeClassifier") else hasattr(obj, name)):
+                boxes = detect_subject_boxes(portrait_mock)
+        self.assertIsInstance(boxes, list)
+
+        # 7. ONNX 1px 极小块补齐边界保护不越界
+        r_dyn = get_cached_onnx_runner(str(good_onnx))
+        tiny = np.zeros((1, 8, 3), dtype=np.uint8)
+        out_tiny = r_dyn.upscale(tiny, tile_size=16, overlap=4, target_size=(16, 2))
+        self.assertEqual(out_tiny.shape, (2, 16, 3))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

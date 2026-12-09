@@ -110,10 +110,10 @@ class AccordionSection(QWidget):
         btn = QPushButton()
         btn.setObjectName("ToolCardBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setMinimumHeight(46)
+        btn.setMinimumHeight(42)
 
         inner = QHBoxLayout(btn)
-        inner.setContentsMargins(8, 5, 8, 5)
+        inner.setContentsMargins(8, 4, 8, 4)
         inner.setSpacing(10)
 
         ico = QLabel()
@@ -306,6 +306,7 @@ class MainWindow(QMainWindow):
         sb_lay.setSpacing(4)
 
         sec_smart = AccordionSection("智能视觉", "smart")
+        sec_smart.setContentsMargins(0, 0, 0, 0)
         sec_smart.add_tool_button("chain", "智能任务链", "多步串联 · 运行前交互确认", lambda: self._open_pipeline())
         sec_smart.add_tool_button("perspective", "四点透视拉平", "黑板 / 白板 / 文档平面矫正", lambda: self._open_perspective())
         sec_smart.add_tool_button("lens", "镜头去畸变", "AI 标定 · 实测镜头库 · 移轴", lambda: self._open_undistort())

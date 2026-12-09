@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -186,26 +187,27 @@ def detect_hardware(force_refresh: bool = False) -> HardwareCapabilities:
     caps.ffmpeg_path = find_ffmpeg()
     caps.cpu_physical_cores = psutil.cpu_count(logical=False) or 4
     caps.cpu_logical_cores = psutil.cpu_count(logical=True) or 8
-    caps.gpu_names = _query_nvidia_gpus()
 
-    # OpenCV 线程和 OpenCL 初始化
-    try:
-        cv2.setNumThreads(caps.cpu_logical_cores)
-        if cv2.ocl.haveOpenCL():
-            cv2.ocl.setUseOpenCL(True)
-            caps.opencl_available = cv2.ocl.useOpenCL()
-            try:
-                dev = cv2.ocl.Device.getDefault()
-                caps.opencl_device = dev.name().strip()
-            except Exception:
-                caps.opencl_device = "OpenCL GPU"
-    except Exception:
-        caps.opencl_available = False
-
-    # 先快速检查 FFmpeg 编译支持哪些编码器，再对存在的硬件编码器做 1 帧实测
-    if caps.ffmpeg_path:
+    def _init_opencl() -> tuple[bool, str]:
         try:
-            enc_out = subprocess.check_output(
+            cv2.setNumThreads(caps.cpu_logical_cores)
+            if cv2.ocl.haveOpenCL():
+                cv2.ocl.setUseOpenCL(True)
+                ok_ocl = cv2.ocl.useOpenCL()
+                try:
+                    dev_name = cv2.ocl.Device.getDefault().name().strip()
+                except Exception:
+                    dev_name = "OpenCL GPU"
+                return ok_ocl, dev_name
+        except Exception:
+            pass
+        return False, ""
+
+    def _query_encoders() -> str:
+        if not caps.ffmpeg_path:
+            return ""
+        try:
+            return subprocess.check_output(
                 [caps.ffmpeg_path, "-hide_banner", "-encoders"],
                 text=True,
                 stderr=subprocess.STDOUT,
@@ -213,17 +215,30 @@ def detect_hardware(force_refresh: bool = False) -> HardwareCapabilities:
                 creationflags=CREATE_NO_WINDOW,
             )
         except Exception:
-            enc_out = ""
+            return ""
 
-        # NVIDIA NVENC 优先实测
+    # 并行执行 nvidia-smi、OpenCL 初始化与 FFmpeg 编码器列表探测，缩减冷启动耗时
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="mf-hw-probe") as pool:
+        f_gpus = pool.submit(_query_nvidia_gpus)
+        f_ocl = pool.submit(_init_opencl)
+        f_enc = pool.submit(_query_encoders)
+        caps.gpu_names = f_gpus.result()
+        caps.opencl_available, caps.opencl_device = f_ocl.result()
+        enc_out = f_enc.result()
+
+    # 并行实测可用硬件编码器（避免 3 路探针串行等待）
+    if caps.ffmpeg_path and enc_out:
         if "h264_nvenc" in enc_out and (caps.gpu_names or sys.platform == "win32"):
             caps.nvenc_h264 = _probe_encoder(caps.ffmpeg_path, "h264_nvenc")
             if caps.nvenc_h264:
                 caps.cuda_hwaccel = True
-                if "hevc_nvenc" in enc_out:
-                    caps.nvenc_hevc = _probe_encoder(caps.ffmpeg_path, "hevc_nvenc")
-                if "av1_nvenc" in enc_out:
-                    caps.nvenc_av1 = _probe_encoder(caps.ffmpeg_path, "av1_nvenc")
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="mf-nv-probe") as nv_pool:
+                    f_hevc = nv_pool.submit(_probe_encoder, caps.ffmpeg_path, "hevc_nvenc") if "hevc_nvenc" in enc_out else None
+                    f_av1 = nv_pool.submit(_probe_encoder, caps.ffmpeg_path, "av1_nvenc") if "av1_nvenc" in enc_out else None
+                    if f_hevc is not None:
+                        caps.nvenc_hevc = f_hevc.result()
+                    if f_av1 is not None:
+                        caps.nvenc_av1 = f_av1.result()
 
         # 若无 NVENC 再探 Intel QSV 与 AMD AMF（避免无意义耗时）
         if not caps.nvenc_h264 and "h264_qsv" in enc_out:

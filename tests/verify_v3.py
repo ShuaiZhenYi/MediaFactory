@@ -19,7 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.enhance_ops import EnhanceParams, process_image_enhance, process_video_enhance
+from core.enhance_ops import DEFAULT_VIDEO_MODEL, EnhanceParams, process_image_enhance, process_video_enhance
 from core.hardware import HardwareSettings, detect_hardware
 from core.media_info import imread_unicode, probe_media
 from core.pipeline import PipelineStep, execute_pipeline, make_default_step
@@ -48,7 +48,7 @@ def main() -> int:
         cv2.imencode(".jpg", blurry, [cv2.IMWRITE_JPEG_QUALITY, 72])[1].tofile(src_img)
 
         out_enh_img = str(tmp_dir / "enhanced_2x.png")
-        p_enh = EnhanceParams(preset="document", scale_factor=2.0, denoise_strength=0.25, sharpen_strength=1.0, clarity_strength=0.4, output_format="png")
+        p_enh = EnhanceParams(model_name="clearreality-span", preset="document", scale_factor=2.0, denoise_strength=0.25, sharpen_strength=1.0, clarity_strength=0.4, output_format="png")
         t0 = time.perf_counter()
         eng_i = process_image_enhance(src_img, out_enh_img, p_enh, hw)
         dt_i = time.perf_counter() - t0
@@ -67,7 +67,7 @@ def main() -> int:
         eng_v = process_video_enhance(
             src_vid,
             out_enh_vid,
-            EnhanceParams(preset="denoise_video", scale_factor=1.5, denoise_strength=0.5, sharpen_strength=0.6, output_format="mp4"),
+            EnhanceParams(model_name=DEFAULT_VIDEO_MODEL, preset="denoise_video", scale_factor=1.5, denoise_strength=0.5, sharpen_strength=0.6, output_format="mp4"),
             hw,
         )
         v_info = probe_media(out_enh_vid)
@@ -127,7 +127,7 @@ def main() -> int:
         app.setFont(QFont("Microsoft YaHei UI", 10))
         app.setStyleSheet(APP_STYLESHEET)
 
-        shot_dir = ROOT / "tests" / "_ui_shots_v3"
+        shot_dir = tmp_dir / "_ui_shots_v3"
         shot_dir.mkdir(parents=True, exist_ok=True)
 
         win = MainWindow()
@@ -140,7 +140,9 @@ def main() -> int:
         e_dlg = EnhanceDialog(initial_files=[src_img])
         e_dlg.move(-3000, -3000)
         e_dlg.show()
-        e_dlg._refresh_preview()
+        e_dlg._run_ai_preview()
+        if e_dlg._worker is not None:
+            e_dlg._worker.wait(10000)
         app.processEvents()
         e_dlg.grab().save(str(shot_dir / "enhance_dialog.png"))
         e_dlg.close()

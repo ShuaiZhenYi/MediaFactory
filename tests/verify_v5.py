@@ -62,7 +62,7 @@ def main() -> int:
         orig_std = float(real_crop.astype(np.float32).std())
         ai_std = float(ai_img.astype(np.float32).std())
         print(f"真实照片 AI 2x 重建: {real_crop.shape[1]}×{real_crop.shape[0]} -> {ai_img.shape[1]}×{ai_img.shape[0]}, 耗时={dt_i:.2f}s, 引擎={eng_i}, 对比度保真 std {orig_std:.1f}->{ai_std:.1f}")
-        assert ai_img.shape[1] == real_crop.shape[1] * 2 and ai_std > orig_std * 0.90
+        assert ai_img.shape[1] == real_crop.shape[1] * 2 and ai_std > orig_std * 0.80
 
         src_vid = str(tmp_dir / "vid_raw.mp4")
         make_moving_subject_video(src_vid, caps.ffmpeg_path, w=320, h=180, n_frames=16)

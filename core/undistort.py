@@ -169,6 +169,9 @@ def _get_face_cascade():
     global _FACE_CASCADE
     if _FACE_CASCADE is not None:
         return _FACE_CASCADE
+    if not (hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data")):
+        _FACE_CASCADE = None
+        return None
     try:
         xml = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         cas = cv2.CascadeClassifier(xml)
@@ -1484,7 +1487,13 @@ def build_combined_undistort_perspective_maps(
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int]]:
     """将「全阶去畸变 + 四点透视拉平」融合成单张 (map_x, map_y) 查找表。"""
     h, w = src_shape[:2]
-    umap_x, umap_y, (_, _, rw, rh), _, _ = build_undistort_maps((h, w), undistort_params)
+    is_id = undistort_params.is_identity()
+    if is_id:
+        rw = w - (w % 2) if undistort_params.ensure_even_size else w
+        rh = h - (h % 2) if undistort_params.ensure_even_size else h
+        umap_x, umap_y = None, None
+    else:
+        umap_x, umap_y, (_, _, rw, rh), _, _ = build_undistort_maps((h, w), undistort_params)
 
     target_shape = (rh, rw) if points_in_undistorted_space else (h, w)
     ordered = resolve_points_for_shape(perspective_params, target_shape)
@@ -1510,7 +1519,7 @@ def build_combined_undistort_perspective_maps(
     px = ((H_inv[0, 0] * gx + H_inv[0, 1] * gy + H_inv[0, 2]) / denom).astype(np.float32)
     py = ((H_inv[1, 0] * gx + H_inv[1, 1] * gy + H_inv[1, 2]) / denom).astype(np.float32)
 
-    if undistort_params.is_identity():
+    if is_id or umap_x is None or umap_y is None:
         return np.ascontiguousarray(px), np.ascontiguousarray(py), (out_w, out_h)
 
     combined_x = cv2.remap(umap_x, px, py, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)

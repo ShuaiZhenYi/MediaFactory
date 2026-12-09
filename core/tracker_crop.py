@@ -44,6 +44,8 @@ from .video_io import (
     drain_queue,
     get_with_abort,
     put_with_abort,
+    resolve_container_video_codec,
+    select_container_audio_args,
     terminate_process_safely,
 )
 
@@ -96,25 +98,27 @@ class TrackTrajectoryReport:
 
 
 def detect_subject_boxes(img_bgr: np.ndarray) -> List[Tuple[BBox, str]]:
-    """自动检测画面中的人物（优先人脸扩肩胸框，其次 HOG 全身行人），返回 [((x,y,w,h), 标签), ...]。"""
+    """自动检测画面中的人物（优先人脸扩肩胸框，其次 HOG 全身行人，若环境缺级联分类器则启用肤色与轮廓启发式兜底）。"""
     h, w = img_bgr.shape[:2]
     scale = min(1.0, 800.0 / max(h, w))
     small = cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else img_bgr
+    sh, sw = small.shape[:2]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
 
     results: List[Tuple[BBox, str]] = []
 
-    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    if os.path.exists(cascade_path):
-        face_cls = cv2.CascadeClassifier(cascade_path)
-        faces = face_cls.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(28, 28))
-        for fx, fy, fw, fh in faces:
-            bx = max(0.0, (fx - fw * 0.65) / scale)
-            by = max(0.0, (fy - fh * 0.45) / scale)
-            bw = min(float(w) - bx, (fw * 2.3) / scale)
-            bh = min(float(h) - by, (fh * 2.8) / scale)
-            results.append(((bx, by, bw, bh), "检测到人物(人脸)"))
+    if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if os.path.exists(cascade_path):
+            face_cls = cv2.CascadeClassifier(cascade_path)
+            faces = face_cls.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(28, 28))
+            for fx, fy, fw, fh in faces:
+                bx = max(0.0, (fx - fw * 0.65) / scale)
+                by = max(0.0, (fy - fh * 0.45) / scale)
+                bw = min(float(w) - bx, (fw * 2.3) / scale)
+                bh = min(float(h) - by, (fh * 2.8) / scale)
+                results.append(((bx, by, bw, bh), "检测到人物(人脸)"))
 
     if not results:
         try:
@@ -129,6 +133,33 @@ def detect_subject_boxes(img_bgr: np.ndarray) -> List[Tuple[BBox, str]]:
                 bw = min(float(w) - bx, rw / scale)
                 bh = min(float(h) - by, rh / scale)
                 results.append(((bx, by, bw, bh), "检测到人物(全身)"))
+        except Exception:
+            pass
+
+    if not results:
+        # OpenCV 5.0 等环境缺少 CascadeClassifier 时的轻量 YCrCb 肤色轮廓兜底检测
+        try:
+            ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+            mask = cv2.inRange(ycrcb, np.array([30, 133, 77], dtype=np.uint8), np.array([245, 175, 128], dtype=np.uint8))
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k, iterations=2)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_area = float(sw * sh) * 0.012
+            for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
+                area = float(cv2.contourArea(cnt))
+                if area < min_area:
+                    continue
+                fx, fy, fw, fh = cv2.boundingRect(cnt)
+                ar = fw / max(1.0, float(fh))
+                if not (0.45 <= ar <= 1.6):
+                    continue
+                bx = max(0.0, (fx - fw * 0.55) / scale)
+                by = max(0.0, (fy - fh * 0.30) / scale)
+                bw = min(float(w) - bx, (fw * 2.1) / scale)
+                bh = min(float(h) - by, (fh * 2.4) / scale)
+                results.append(((bx, by, bw, bh), "检测到人物(轮廓估计)"))
+                break
         except Exception:
             pass
 
@@ -1034,8 +1065,9 @@ def process_video_track_crop(
         prefer_16bit_hdr=True,
     ) as stream:
         preserve_hdr = bool(stream.hdr_preserved or stream.is_16bit)
+        eff_codec = resolve_container_video_codec(params.output_format, params.video_codec)
         enc = adapt_encoder_for_hdr(
-            params.video_codec,
+            eff_codec,
             info,
             preserve_hdr=preserve_hdr,
             caps=caps,
@@ -1092,8 +1124,8 @@ def process_video_track_crop(
                 cmd += list(enc["args"])
                 cmd += color_args
                 if has_audio:
-                    # 不加 -shortest，避免短音轨截断视频尾部
-                    cmd += ["-c:a", "copy"]
+                    # 根据源/目标容器安全选择音频参数且不加 -shortest，避免短音轨截断尾部或跨容器 copy 崩溃
+                    cmd += select_container_audio_args(input_path, params.output_format, params.audio_mode)
                 else:
                     cmd += ["-an"]
                 if params.output_format.lower() in ("mp4", "mov"):
@@ -1128,7 +1160,7 @@ def process_video_track_crop(
                         patch = patch.astype(expected_dtype)
                     try:
                         proc.stdin.write(memoryview(np.ascontiguousarray(patch)))
-                    except BrokenPipeError:
+                    except (BrokenPipeError, OSError):
                         stop_reader.set()
                         break
                     processed += 1

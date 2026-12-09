@@ -34,6 +34,18 @@ All notable changes to **MediaFactory (视界工厂)** are documented in this fi
 - **任务链与国际化**：同步更新默认超分步骤、预设模板与完整中/英文词典，保留旧版模型名别名映射以向后兼容历史配置。
 - **Qt 对话框线程关闭收尾**：重写 `close()` 确保未曾 `.show()` 的对话框关闭时同样正确停止并等待后台工作线程。
 
+### Fixed / 修复
+- **WebM 容器视频编码器自动协同与管道错误透传**：修复视频 AI 超分 / 视觉管线 / 跟随剪切导出 `.webm` 时未自动将默认 H.264 切换为 VP9/libopus 导致 `OSError(22)` 崩溃的问题（提取公共 `resolve_container_video_codec` 与 `select_container_audio_args`），并统一捕获 `OSError` 以保留完整 FFmpeg 错误输出。
+- **RGB (`gbr`) 源视频色彩空间与 `hevc_nvenc` HDR10 VUI 元数据透传**：`build_color_metadata_args()` 安全过滤 `gbr`/`rgb`/`unknown` 防止 YUV 硬件编码报错；`adapt_encoder_for_hdr()` 为 `hevc_nvenc` HDR10 输出自动注入 `hevc_metadata` bitstream filter，完整保留 `bt2020nc / bt2020 / smpte2084` 与 10-bit。
+- **OpenCV 5.0 兼容性加固**：在 `core/tracker_crop.py` 与 `core/undistort.py` 增加 `CascadeClassifier` 可用性保护与轻量 YCrCb 肤色轮廓兜底检测，并在 `requirements.txt` 收敛 `opencv-python>=4.10,<5.0`。
+- **英文双语界面完整补全 & 视觉排版优化**：补全 130+ 处缺失词条与动态文案翻译实现全界面零中文残留；微调侧边栏卡片高度、Lensfun 下拉框自适应宽度及进度条对比度。
+
+### Performance / 性能优化
+- **DirectML 固定尺寸分块反射填充**：`OnnxSuperResRunner._infer_tile_rgb` 在 DirectML 后端下统一将边缘与小尺寸分块填充至标准 `(tile_h, tile_w)`，消除图像边缘不同尺寸分块触发计算图重编译的卡顿惩罚。
+- **视频超分双缓冲异步流水线**：将 `process_video_enhance` 的「ONNX 推理」与「后处理融合 + FFmpeg 管道写入」拆分为两级异步线程并行执行，提升吞吐帧率。
+- **48MP 大图调色 66× 提速**：`image_ops._apply_transform_and_color` 对 8-bit 图像亮度/对比度调整改用预计算 256 项 `cv2.LUT` 查表，48MP 耗时由 `0.51s` 降至 `<0.01s` 并显著降低临时内存峰值。
+- **并行硬件探测与工作台秒开**：`detect_hardware()` 并行运行 GPU / OpenCL / NVENC 探针缩减冷启动耗时；`EnhanceDialog` 默认优选冷启动 <1s 的 `purephoto-realplksr` 实现秒开即时预览（DAT-2 旗舰模型按需切换并附编译耗时提示）。
+
 ### Removed / 移除
 - 彻底移除老旧的 2021 年 `Real-ESRGAN NCNN Vulkan` 外部 `.exe` 引擎、临时 JPG 批处理目录及相应旧依赖代码（不再受限于仅 Windows 平台）。
 

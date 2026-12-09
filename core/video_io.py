@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import subprocess
 import threading
+from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 import cv2
@@ -133,13 +134,57 @@ def terminate_process_safely(proc: Optional[subprocess.Popen]) -> None:
         pass
 
 
+def resolve_container_video_codec(output_format: str, requested_codec: str) -> str:
+    """按目标封装格式归一化视频编码器（防止 WebM 容器误配 H.264 导致封装写头崩溃）。"""
+    fmt = (output_format or "").lower().lstrip(".")
+    codec = (requested_codec or "h264").lower()
+    if fmt == "webm" and codec not in ("vp9", "av1"):
+        return "vp9"
+    return codec
+
+
+def select_container_audio_args(
+    input_path: str,
+    output_format: str,
+    audio_mode: str,
+    audio_bitrate: str = "192k",
+) -> List[str]:
+    """根据源路径与目标容器安全选择音频编码参数，防止跨容器 -c:a copy 失败。"""
+    if audio_mode == "mute":
+        return ["-an"]
+    dst_fmt = (output_format or "").lower().lstrip(".")
+    src_ext = Path(input_path).suffix.lower().lstrip(".")
+    if dst_fmt == "webm":
+        if audio_mode == "copy" and src_ext == "webm":
+            return ["-c:a", "copy"]
+        return ["-c:a", "libopus", "-b:a", "128k"]
+    if audio_mode == "copy":
+        if dst_fmt == "mkv" or src_ext in ("mp4", "mov", "m4v"):
+            return ["-c:a", "copy"]
+    return ["-c:a", "aac", "-b:a", audio_bitrate]
+
+
+def _safe_yuv_colorspace(cs: str) -> str:
+    low = (cs or "").strip().lower()
+    if not low or low in ("gbr", "rgb", "unknown", "reserved", "ycgco"):
+        return ""
+    return low
+
+
+def _safe_color_tag(val: str) -> str:
+    low = (val or "").strip().lower()
+    if not low or low in ("unknown", "reserved"):
+        return ""
+    return low
+
+
 def build_color_metadata_args(info: MediaInfo, preserve_hdr: bool) -> List[str]:
-    """根据源视频色彩信息构造 FFmpeg 输出色彩标签，防止静默丢失 HDR/BT.709 元数据。"""
+    """根据源视频色彩信息构造 FFmpeg 输出色彩标签，防止静默丢失 HDR/BT.709 元数据及误传 RGB(gbr) 导致 YUV 编码失败。"""
     args: List[str] = []
     if info.is_hdr and preserve_hdr:
-        cs = info.color_space or "bt2020nc"
-        cp = info.color_primaries or "bt2020"
-        trc = info.color_trc or "smpte2084"
+        cs = _safe_yuv_colorspace(info.color_space) or "bt2020nc"
+        cp = _safe_color_tag(info.color_primaries) or "bt2020"
+        trc = _safe_color_tag(info.color_trc) or "smpte2084"
         args += ["-colorspace", cs, "-color_primaries", cp, "-color_trc", trc]
         return args
 
@@ -148,12 +193,18 @@ def build_color_metadata_args(info: MediaInfo, preserve_hdr: bool) -> List[str]:
         args += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
         return args
 
-    if info.color_space:
-        args += ["-colorspace", info.color_space]
-    if info.color_primaries:
-        args += ["-color_primaries", info.color_primaries]
-    if info.color_trc:
-        args += ["-color_trc", info.color_trc]
+    cs = _safe_yuv_colorspace(info.color_space)
+    cp = _safe_color_tag(info.color_primaries)
+    trc = _safe_color_tag(info.color_trc)
+    if cs:
+        args += ["-colorspace", cs]
+    elif (info.color_space or "").strip().lower() in ("gbr", "rgb"):
+        # 源视频为 RGB/gbr 但管线输出 YUV 时显式标为 bt709，避免部分硬件编码器拒绝 gbr
+        args += ["-colorspace", "bt709"]
+    if cp:
+        args += ["-color_primaries", cp]
+    if trc:
+        args += ["-color_trc", trc]
     return args
 
 
@@ -195,6 +246,18 @@ def adapt_encoder_for_hdr(
         args = _replace_pix_fmt(args, "p010le")
         if "-profile:v" not in args:
             args += ["-profile:v", "main10"]
+        if info.is_hdr:
+            # hevc_nvenc 不会自动将顶层 -color_primaries/-color_trc 写入 SPS VUI，需通过 hevc_metadata bsf 注入
+            cp_map = {"bt709": 1, "bt2020": 9}
+            trc_map = {"bt709": 1, "smpte2084": 16, "arib-std-b67": 18}
+            cs_map = {"bt709": 1, "bt2020nc": 9, "bt2020c": 10}
+            cp_code = cp_map.get(_safe_color_tag(info.color_primaries), 9)
+            trc_code = trc_map.get(_safe_color_tag(info.color_trc), 16)
+            cs_code = cs_map.get(_safe_yuv_colorspace(info.color_space), 9)
+            args += [
+                "-bsf:v",
+                f"hevc_metadata=colour_primaries={cp_code}:transfer_characteristics={trc_code}:matrix_coefficients={cs_code}",
+            ]
         label = f"{label} 10-bit HDR"
     elif encoder_name in ("libx265", "libx264", "libvpx-vp9"):
         args = _replace_pix_fmt(args, "yuv420p10le")

@@ -48,6 +48,8 @@ from .video_io import (
     drain_queue,
     get_with_abort,
     put_with_abort,
+    resolve_container_video_codec,
+    select_container_audio_args,
     terminate_process_safely,
 )
 
@@ -67,7 +69,7 @@ AI_MODELS: Dict[str, Dict[str, object]] = {
     # ---------- 照片端（最高画质优先） ----------
     "nomos2-hq-dat2": {
         "label": "旗舰照片重塑 (Nomos2 HQ · DAT-2 Transformer)",
-        "desc": "2024–2025 双聚合 Transformer，毛发、纹理与光影最接近实拍，告别油画感与网纹",
+        "desc": "2024–2025 双聚合 Transformer，毛发、纹理与光影最接近实拍（首次加载需编译计算图约 30~60s）",
         "filename": "4xNomos2_hq_dat2_fp32.onnx",
         "media_kind": "photo",
         "native_scale": 4,
@@ -76,7 +78,7 @@ AI_MODELS: Dict[str, Dict[str, object]] = {
     },
     "purephoto-realplksr": {
         "label": "高速照片精修 (PurePhoto · RealPLKSR)",
-        "desc": "2025 大卷积核实拍架构，比 DAT-2 快约 5 倍，质感锐利干净，适合批量修图",
+        "desc": "2025 大卷积核实拍架构，冷启动仅 <1s 且快约 5 倍，质感锐利干净，适合日常修图与批量导出",
         "filename": "4xPurePhoto-RealPLSKR.onnx",
         "media_kind": "photo",
         "native_scale": 4,
@@ -85,7 +87,7 @@ AI_MODELS: Dict[str, Dict[str, object]] = {
     },
     "realwebphoto-v4-dat2": {
         "label": "网图 / 压图专修 (RealWebPhoto v4 · DAT-2)",
-        "desc": "专治微信传输、网页二次压缩导致的模糊与块状伪影，强力恢复干净细节",
+        "desc": "专治微信传输、网页二次压缩导致的模糊与块状伪影（首次加载需编译计算图约 30~60s）",
         "filename": "4xRealWebPhoto_v4_dat2_fp32_opset17.onnx",
         "media_kind": "photo",
         "native_scale": 4,
@@ -367,13 +369,24 @@ class OnnxSuperResRunner:
         raise RuntimeError(f"无法探测 ONNX 模型输入尺寸与缩放倍率: {last_exc}")
 
     def _infer_tile_rgb(self, tile_rgb: np.ndarray, tile_h: int, tile_w: int) -> np.ndarray:
-        """对单个 RGB [0,1] 分块执行 ONNX 推理，自动处理固定输入尺寸及非对齐尺寸反射填充。"""
+        """对单个 RGB [0,1] 分块执行 ONNX 推理。
+
+        当后端为 DirectML 或模型具有固定输入宽高时，统一填充至 `(tile_h, tile_w)`，
+        彻底消除图像边缘变尺寸分块触发 DirectML 执行图重编译的性能惩罚。
+        """
         sc = self.model_scale
         valid_h, valid_w = tile_rgb.shape[:2]
-        pad_b = max(0, tile_h - valid_h) if self.fixed_h is not None else 0
-        pad_r = max(0, tile_w - valid_w) if self.fixed_w is not None else 0
+        is_dml = self.active_provider == "DmlExecutionProvider"
+        pad_b = max(0, tile_h - valid_h) if (self.fixed_h is not None or is_dml) else 0
+        pad_r = max(0, tile_w - valid_w) if (self.fixed_w is not None or is_dml) else 0
         if pad_b > 0 or pad_r > 0:
-            tile_in = cv2.copyMakeBorder(tile_rgb, 0, pad_b, 0, pad_r, borderType=cv2.BORDER_REFLECT_101)
+            # 尺寸<=1px 或超出一倍时反射边界可能越界，回退 BORDER_REPLICATE
+            bmode = (
+                cv2.BORDER_REPLICATE
+                if (valid_h <= 1 or valid_w <= 1 or pad_b >= valid_h or pad_r >= valid_w)
+                else cv2.BORDER_REFLECT_101
+            )
+            tile_in = cv2.copyMakeBorder(tile_rgb, 0, pad_b, 0, pad_r, borderType=bmode)
         else:
             tile_in = tile_rgb
 
@@ -384,11 +397,17 @@ class OnnxSuperResRunner:
             # 部分窗口注意力 Transformer（如自定义 DAT/Swin ONNX）要求宽高为 16 倍数，自动反射补齐重试
             if self.fixed_h is not None or self.fixed_w is not None:
                 raise
-            ph = ((valid_h + 15) // 16) * 16 - valid_h
-            pw = ((valid_w + 15) // 16) * 16 - valid_w
+            cur_h, cur_w = tile_in.shape[:2]
+            ph = ((cur_h + 15) // 16) * 16 - cur_h
+            pw = ((cur_w + 15) // 16) * 16 - cur_w
             if ph == 0 and pw == 0:
                 raise
-            padded = cv2.copyMakeBorder(tile_rgb, 0, ph, 0, pw, borderType=cv2.BORDER_REFLECT_101)
+            bmode2 = (
+                cv2.BORDER_REPLICATE
+                if (cur_h <= 1 or cur_w <= 1 or ph >= cur_h or pw >= cur_w)
+                else cv2.BORDER_REFLECT_101
+            )
+            padded = cv2.copyMakeBorder(tile_in, 0, ph, 0, pw, borderType=bmode2)
             pred_full = self._extract_hwc(self._run_session(self._make_tensor(padded)))
 
         return pred_full[: valid_h * sc, : valid_w * sc]
@@ -840,19 +859,7 @@ def process_image_enhance(
 
 def _select_video_enhance_audio_args(input_path: str, output_format: str, audio_mode: str) -> List[str]:
     """根据输入封装与目标容器安全选择音频参数，防止 WebM/AVI 等跨容器 -c:a copy 封装崩溃。"""
-    if audio_mode == "mute":
-        return ["-an"]
-    dst_fmt = output_format.lower()
-    src_ext = Path(input_path).suffix.lower().lstrip(".")
-    if dst_fmt == "webm":
-        if audio_mode == "copy" and src_ext == "webm":
-            return ["-c:a", "copy"]
-        return ["-c:a", "libopus", "-b:a", "128k"]
-    if audio_mode == "copy":
-        # MKV 兼容绝大多数音频编码；MP4/MOV 仅在源本身是 MP4/MOV/M4V 时直接流复制，其余安全转 AAC
-        if dst_fmt == "mkv" or src_ext in ("mp4", "mov", "m4v"):
-            return ["-c:a", "copy"]
-    return ["-c:a", "aac", "-b:a", "192k"]
+    return select_container_audio_args(input_path, output_format, audio_mode, audio_bitrate="192k")
 
 
 def compute_adaptive_enhance_batch_size(
@@ -898,12 +905,15 @@ def process_video_enhance(
         scale = max(1.0, min(4.0, float(params.scale_factor)))
         out_w, out_h = _compute_target_size(src_w, src_h, scale, ensure_even_size=True)
 
-        enc = resolve_video_encoder(params.video_codec, caps, hw_settings, quality_crf=params.quality_crf)
+        eff_codec = resolve_container_video_codec(params.output_format, params.video_codec)
+        enc = resolve_video_encoder(eff_codec, caps, hw_settings, quality_crf=params.quality_crf)
         color_args = build_color_metadata_args(info, preserve_hdr=False)
         engine_tag = f"{runner_label} + {enc['label']}"
 
         queue_depth = compute_adaptive_enhance_batch_size(src_w, src_h, out_w, out_h)
         frame_q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=queue_depth)
+        out_q_depth = max(2, min(4, queue_depth))
+        out_q: "queue.Queue[Optional[Tuple[np.ndarray, Optional[np.ndarray]]]]" = queue.Queue(maxsize=out_q_depth)
         stop_event = threading.Event()
         err_lock = threading.Lock()
         worker_err: List[BaseException] = []
@@ -930,10 +940,59 @@ def process_video_enhance(
                 put_with_abort(frame_q, None, _is_aborted)
 
         t0 = time.perf_counter()
-        last_report = t0
+        last_report = [t0]
         proc: Optional[subprocess.Popen] = None
         stderr_drainer: Optional[StderrDrainer] = None
         reader_thread = threading.Thread(target=_reader_worker, daemon=True)
+
+        def _writer_worker(active_proc: subprocess.Popen) -> None:
+            assert active_proc.stdin is not None
+            try:
+                while True:
+                    got_o, item = get_with_abort(out_q, _is_aborted)
+                    if not got_o or item is None:
+                        break
+                    fr_in, ai_raw = item
+                    if ai_raw is not None:
+                        out_fr = _finalize_scale_and_blend(
+                            fr_in,
+                            ai_raw,
+                            scale,
+                            params.ai_blend,
+                            artifact_guard=params.artifact_guard,
+                            ensure_even_size=True,
+                        )
+                    else:
+                        out_fr = cv2.resize(fr_in, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+
+                    if out_fr.shape[1] != out_w or out_fr.shape[0] != out_h:
+                        out_fr = cv2.resize(out_fr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                    if out_fr.shape != (out_h, out_w, 3) or out_fr.dtype != np.uint8:
+                        raise RuntimeError(
+                            f"超分帧尺寸/格式异常: 预期 {(out_h, out_w, 3)} uint8，实际 {out_fr.shape} {out_fr.dtype}"
+                        )
+
+                    try:
+                        active_proc.stdin.write(memoryview(np.ascontiguousarray(out_fr)))
+                    except (BrokenPipeError, OSError) as exc:
+                        stop_event.set()
+                        with err_lock:
+                            worker_err.append(RuntimeError(f"视频超分编码器管道关闭: {exc}"))
+                        break
+
+                    encoded_count[0] += 1
+                    now = time.perf_counter()
+                    if progress_cb and (now - last_report[0] >= 0.20):
+                        last_report[0] = now
+                        pct = min(98.5, (encoded_count[0] / max(1, total_frames)) * 100.0) if total_frames > 0 else 50.0
+                        spd = encoded_count[0] / max(0.05, now - t0)
+                        progress_cb(pct, f"{engine_tag} · {spd:.1f} fps ({encoded_count[0]}/{total_frames or '?'} 帧)")
+            except BaseException as exc:
+                with err_lock:
+                    worker_err.append(exc)
+                stop_event.set()
+
+        writer_thread: Optional[threading.Thread] = None
 
         try:
             with staged_output_path(output_path) as staged_out:
@@ -968,8 +1027,9 @@ def process_video_enhance(
                 )
                 stderr_drainer = StderrDrainer(proc.stderr, max_lines=40)
                 reader_thread.start()
+                writer_thread = threading.Thread(target=_writer_worker, args=(proc,), daemon=True)
+                writer_thread.start()
 
-                assert proc.stdin is not None
                 while True:
                     if cancel_event and cancel_event.is_set():
                         stop_event.set()
@@ -979,50 +1039,46 @@ def process_video_enhance(
                     if not got or fr is None:
                         break
 
-                    if runner is not None:
-                        ai_raw = runner.upscale(
+                    ai_raw = (
+                        runner.upscale(
                             fr,
                             tile_size=tile_sz,
                             overlap=overlap,
                             cancel_event=cancel_event,
                             target_size=(out_w, out_h),
                         )
-                        out_fr = _finalize_scale_and_blend(
-                            fr,
-                            ai_raw,
-                            scale,
-                            params.ai_blend,
-                            artifact_guard=params.artifact_guard,
-                            ensure_even_size=True,
-                        )
-                    else:
-                        out_fr = cv2.resize(fr, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+                        if runner is not None
+                        else None
+                    )
+                    if not put_with_abort(out_q, (fr, ai_raw), _is_aborted):
+                        break
 
-                    if out_fr.shape[1] != out_w or out_fr.shape[0] != out_h:
-                        out_fr = cv2.resize(out_fr, (out_w, out_h), interpolation=cv2.INTER_AREA)
-                    if out_fr.shape != (out_h, out_w, 3) or out_fr.dtype != np.uint8:
-                        raise RuntimeError(
-                            f"超分帧尺寸/格式异常: 预期 {(out_h, out_w, 3)} uint8，实际 {out_fr.shape} {out_fr.dtype}"
-                        )
-
-                    try:
-                        proc.stdin.write(memoryview(np.ascontiguousarray(out_fr)))
-                    except BrokenPipeError:
-                        stop_event.set()
-                        raise RuntimeError("视频超分编码器管道提前关闭 (BrokenPipeError)")
-
-                    encoded_count[0] += 1
-                    now = time.perf_counter()
-                    if progress_cb and (now - last_report >= 0.20):
-                        last_report = now
-                        pct = min(98.5, (encoded_count[0] / max(1, total_frames)) * 100.0) if total_frames > 0 else 50.0
-                        spd = encoded_count[0] / max(0.05, now - t0)
-                        progress_cb(pct, f"{engine_tag} · {spd:.1f} fps ({encoded_count[0]}/{total_frames or '?'} 帧)")
-
+                put_with_abort(out_q, None, _is_aborted)
                 reader_thread.join(timeout=5.0)
+                if writer_thread is not None:
+                    while writer_thread.is_alive():
+                        writer_thread.join(timeout=0.1)
+                        if cancel_event and cancel_event.is_set():
+                            stop_event.set()
+                            break
+
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("任务已取消")
                 if worker_err:
+                    # 若写入端报管道错，先等 FFmpeg 退出并提取明确 stderr
+                    try:
+                        if proc.stdin is not None and not proc.stdin.closed:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        rc_err = proc.wait(timeout=5.0)
+                    except Exception:
+                        terminate_process_safely(proc)
+                        rc_err = -1
+                    stderr_msg_err = stderr_drainer.join(timeout=2.0) if stderr_drainer else ""
+                    if rc_err != 0 and stderr_msg_err:
+                        raise RuntimeError(f"AI 增强视频编码失败 (code={rc_err}): {stderr_msg_err[-400:]}")
                     raise worker_err[0]
 
                 try:
@@ -1048,13 +1104,17 @@ def process_video_enhance(
         except BaseException:
             stop_event.set()
             drain_queue(frame_q)
+            drain_queue(out_q)
             terminate_process_safely(proc)
             raise
         finally:
             stop_event.set()
             drain_queue(frame_q)
+            drain_queue(out_q)
             if reader_thread.is_alive():
                 reader_thread.join(timeout=3.0)
+            if writer_thread is not None and writer_thread.is_alive():
+                writer_thread.join(timeout=3.0)
             terminate_process_safely(proc)
             if stderr_drainer is not None:
                 stderr_drainer.join(timeout=1.0)

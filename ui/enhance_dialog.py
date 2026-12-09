@@ -41,6 +41,7 @@ from core.enhance_ops import (
     is_superres_model_available,
 )
 from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media, extract_video_frame, imread_unicode
+from .i18n import tr_text
 from .interactive_canvas import CompareCanvas
 
 
@@ -378,9 +379,7 @@ class EnhanceDialog(QDialog):
     def _preferred_default_model(self, media_type: str) -> str:
         if media_type == "video":
             return DEFAULT_VIDEO_MODEL
-        # 有 GPU 时默认照片旗舰 DAT-2；纯 CPU 模式下默认高速高质量 RealPLKSR（快约 12 倍且无伪影）
-        if self._has_gpu:
-            return DEFAULT_PHOTO_MODEL
+        # 交互工作台默认优选 RealPLKSR（冷启动 <1s 即时预览），旗舰 DAT-2 可随时在下拉框按需切换
         return "purephoto-realplksr"
 
     def _populate_models_for_media(self, media_type: str) -> None:
@@ -505,7 +504,7 @@ class EnhanceDialog(QDialog):
     def _on_model_changed(self) -> None:
         key = str(self.model_combo.currentData())
         if key in AI_MODELS:
-            self.model_desc_lbl.setText(str(AI_MODELS[key]["desc"]))
+            self.model_desc_lbl.setText(tr_text(str(AI_MODELS[key]["desc"])))
         # 主动切换内置模型时清空旧的自定义路径，避免被隐藏路径劫持
         if self.onnx_edit.text().strip():
             self.onnx_edit.clear()
@@ -615,7 +614,7 @@ class EnhanceDialog(QDialog):
         mp = (tw * th) / 1e6
         head = f"{prefix} · " if prefix else ""
         self.res_banner.setText(
-            f"{head}{self._preview_region_text} · 成品输出 {tw}×{th} ({mp:.1f} MP, {sc:g}x)"
+            tr_text(f"{head}{self._preview_region_text} · 成品输出 {tw}×{th} ({mp:.1f} MP, {sc:g}x)")
         )
 
     def build_params(self) -> EnhanceParams:
@@ -640,11 +639,14 @@ class EnhanceDialog(QDialog):
         self.btn_ai_preview.setEnabled(False)
         p_pv = self.build_params()
         if p_pv.onnx_model_path:
-            self.res_banner.setText(f"正在使用自定义 ONNX 模型 ({Path(p_pv.onnx_model_path).name}) 生成 {self._preview_region_text}...")
+            self.res_banner.setText(tr_text(f"正在使用自定义 ONNX 模型 ({Path(p_pv.onnx_model_path).name}) 生成 {self._preview_region_text}..."))
         elif is_superres_model_available(p_pv.model_name, media_type=self._media_type):
-            self.res_banner.setText(f"正在运行新一代 ONNX 模型 ({p_pv.model_name}) 生成 {self._preview_region_text}...")
+            if "dat2" in p_pv.model_name:
+                self.res_banner.setText(tr_text(f"正在加载并编译 DAT-2 模型 ({p_pv.model_name})，首次约需 30~60s，后续实时预览..."))
+            else:
+                self.res_banner.setText(tr_text(f"正在运行新一代 ONNX 模型 ({p_pv.model_name}) 生成 {self._preview_region_text}..."))
         else:
-            self.res_banner.setText("未检测到本地 ONNX 模型，正在使用 Lanczos4 兜底预览...")
+            self.res_banner.setText(tr_text("未检测到本地 ONNX 模型，正在使用 Lanczos4 兜底预览..."))
         p_pv.scale_factor = min(2.0, p_pv.scale_factor)
         self._worker = _AiPreviewWorker(seq, self._preview_src, p_pv, self._media_type)
         self._worker.progress.connect(self._on_ai_preview_progress)

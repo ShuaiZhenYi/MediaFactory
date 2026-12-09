@@ -51,6 +51,8 @@ from .video_io import (
     drain_queue,
     get_with_abort,
     put_with_abort,
+    resolve_container_video_codec,
+    select_container_audio_args,
     terminate_process_safely,
 )
 
@@ -431,8 +433,9 @@ def _process_video_visual_pipeline(
         out_h = max(2, out_h - (out_h % 2))
 
         preserve_hdr = bool(stream.hdr_preserved or stream.is_16bit)
+        eff_codec = resolve_container_video_codec(options.output_format, options.video_codec)
         enc = adapt_encoder_for_hdr(
-            options.video_codec,
+            eff_codec,
             info,
             preserve_hdr=preserve_hdr,
             caps=caps,
@@ -503,8 +506,8 @@ def _process_video_visual_pipeline(
                 cmd += list(enc["args"])
                 cmd += color_args
                 if has_audio_map:
-                    # 不加 -shortest，避免短音轨截断视频尾部
-                    cmd += ["-c:a", "copy"]
+                    # 根据源/目标容器安全选择音频参数且不加 -shortest，避免短音轨截断尾部或跨容器 copy 崩溃
+                    cmd += select_container_audio_args(input_path, options.output_format, options.audio_mode, options.audio_bitrate)
                 else:
                     cmd += ["-an"]
 
@@ -567,7 +570,7 @@ def _process_video_visual_pipeline(
 
                     try:
                         proc.stdin.write(memoryview(np.ascontiguousarray(out_frame)))
-                    except BrokenPipeError:
+                    except (BrokenPipeError, OSError):
                         stop_reader.set()
                         break
 
