@@ -219,10 +219,16 @@ def _static_positive_int(dim: object) -> Optional[int]:
 
 _ONNX_RUNNER_CACHE: Dict[str, "OnnxSuperResRunner"] = {}
 _ONNX_CACHE_LOCK = threading.Lock()
-MAX_ONNX_OUTPUT_PIXELS = 48_000_000  # 48 MP 内存护栏，防止大图 4x 拼接 OOM
+# 目标输出总像素安全上限（采用目标分辨率分块累加 + 大图行条带归约，140 MP 仅需约 420 MB uint8 内存）
+MAX_ONNX_OUTPUT_PIXELS = 140_000_000
+STRIP_REDUCE_THRESHOLD_PIXELS = 24_000_000  # 超过 24 MP 自动启用行条带归约，省 75%~90% 峰值内存
 
 
-def get_cached_onnx_runner(model_path: str, verify_builtin: bool = False) -> "OnnxSuperResRunner":
+def get_cached_onnx_runner(
+    model_path: str,
+    verify_builtin: bool = False,
+    known_scale: Optional[int] = None,
+) -> "OnnxSuperResRunner":
     """按模型路径线程安全复用 ONNX Runtime Session，避免批量任务反复加载模型。"""
     p = Path(model_path).resolve()
     if verify_builtin:
@@ -232,7 +238,7 @@ def get_cached_onnx_runner(model_path: str, verify_builtin: bool = False) -> "On
         cached = _ONNX_RUNNER_CACHE.get(key)
         if cached is not None:
             return cached
-        runner = OnnxSuperResRunner(str(p))
+        runner = OnnxSuperResRunner(str(p), known_scale=known_scale)
         _ONNX_RUNNER_CACHE[key] = runner
         return runner
 
@@ -240,14 +246,16 @@ def get_cached_onnx_runner(model_path: str, verify_builtin: bool = False) -> "On
 class OnnxSuperResRunner:
     """通用新一代 ONNX 超分模型分块推理器（DirectML / CUDA / CPU 自动加速，支持动态/固定尺寸、FP32/FP16、NCHW/NHWC）。"""
 
-    def __init__(self, model_path: str) -> None:
+    def __init__(self, model_path: str, known_scale: Optional[int] = None) -> None:
         import onnxruntime as ort
 
         self.model_path = model_path
+        self._infer_lock = threading.Lock()
         available = ort.get_available_providers()
         preferred = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider") if p in available]
         opts = ort.SessionOptions()
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # EXTENDED 兼顾高效算子融合与快速冷启动，避免大型 DAT-2 图在全量编译上卡顿十余秒
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
 
         try:
             self.session = ort.InferenceSession(model_path, sess_options=opts, providers=preferred or ["CPUExecutionProvider"])
@@ -292,7 +300,10 @@ class OnnxSuperResRunner:
             self.fixed_h = _static_positive_int(raw_shape[2])
             self.fixed_w = _static_positive_int(raw_shape[3])
 
-        self.model_scale = self._probe_scale(out_meta.shape)
+        if known_scale is not None and int(known_scale) >= 1:
+            self.model_scale = int(known_scale)
+        else:
+            self.model_scale = self._probe_scale(out_meta.shape)
 
     @property
     def provider_label(self) -> str:
@@ -314,6 +325,11 @@ class OnnxSuperResRunner:
         if self.layout == "NCHW":
             arr = np.transpose(arr, (1, 2, 0))
         return np.clip(arr.astype(np.float32), 0.0, 1.0)
+
+    def _run_session(self, inp: np.ndarray) -> np.ndarray:
+        """线程安全地执行一次 ONNX 前向推理（防止 DirectML/CUDA 多线程并发竞争同一 Session）。"""
+        with self._infer_lock:
+            return self.session.run([self.output_name], {self.input_name: inp})[0]
 
     def _probe_scale(self, out_shape_meta: object) -> int:
         out_dims = list(out_shape_meta or []) if isinstance(out_shape_meta, (list, tuple)) else []
@@ -337,12 +353,39 @@ class OnnxSuperResRunner:
             try:
                 dummy_hwc = np.zeros((ph, pw, 3), dtype=np.float32)
                 inp = self._make_tensor(dummy_hwc)
-                out = self.session.run([self.output_name], {self.input_name: inp})[0]
+                out = self._run_session(inp)
                 out_w = out.shape[2] if self.layout == "NHWC" else out.shape[3]
                 return max(1, int(round(float(out_w) / float(pw))))
             except Exception as exc:
                 last_exc = exc
         raise RuntimeError(f"无法探测 ONNX 模型输入尺寸与缩放倍率: {last_exc}")
+
+    def _infer_tile_rgb(self, tile_rgb: np.ndarray, tile_h: int, tile_w: int) -> np.ndarray:
+        """对单个 RGB [0,1] 分块执行 ONNX 推理，自动处理固定输入尺寸及非对齐尺寸反射填充。"""
+        sc = self.model_scale
+        valid_h, valid_w = tile_rgb.shape[:2]
+        pad_b = max(0, tile_h - valid_h) if self.fixed_h is not None else 0
+        pad_r = max(0, tile_w - valid_w) if self.fixed_w is not None else 0
+        if pad_b > 0 or pad_r > 0:
+            tile_in = cv2.copyMakeBorder(tile_rgb, 0, pad_b, 0, pad_r, borderType=cv2.BORDER_REFLECT_101)
+        else:
+            tile_in = tile_rgb
+
+        try:
+            inp = self._make_tensor(tile_in)
+            pred_full = self._extract_hwc(self._run_session(inp))
+        except Exception:
+            # 部分窗口注意力 Transformer（如自定义 DAT/Swin ONNX）要求宽高为 16 倍数，自动反射补齐重试
+            if self.fixed_h is not None or self.fixed_w is not None:
+                raise
+            ph = ((valid_h + 15) // 16) * 16 - valid_h
+            pw = ((valid_w + 15) // 16) * 16 - valid_w
+            if ph == 0 and pw == 0:
+                raise
+            padded = cv2.copyMakeBorder(tile_rgb, 0, ph, 0, pw, borderType=cv2.BORDER_REFLECT_101)
+            pred_full = self._extract_hwc(self._run_session(self._make_tensor(padded)))
+
+        return pred_full[: valid_h * sc, : valid_w * sc]
 
     def upscale(
         self,
@@ -350,10 +393,18 @@ class OnnxSuperResRunner:
         tile_size: int = 256,
         overlap: int = 16,
         cancel_event: Optional[threading.Event] = None,
+        target_size: Optional[Tuple[int, int]] = None,
+        tile_progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> np.ndarray:
+        """执行分块 ONNX 超分，支持直接按目标分辨率拼接 + 大图行条带内存归约 + 实时分块进度回报。"""
         h, w = img_bgr.shape[:2]
         sc = self.model_scale
-        out_h, out_w = h * sc, w * sc
+        if target_size is not None:
+            out_w = max(2, int(target_size[0]))
+            out_h = max(2, int(target_size[1]))
+        else:
+            out_w, out_h = w * sc, h * sc
+
         if out_h * out_w > MAX_ONNX_OUTPUT_PIXELS:
             raise ValueError(
                 f"ONNX 超分目标分辨率 {out_w}×{out_h}（{out_w * out_h / 1e6:.1f} MP）超出内存安全上限"
@@ -368,51 +419,123 @@ class OnnxSuperResRunner:
         if self.fixed_h is None and self.fixed_w is None and h <= tile_h and w <= tile_w:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("任务已取消")
-            inp = self._make_tensor(rgb)
-            pred = self._extract_hwc(self.session.run([self.output_name], {self.input_name: inp})[0])
-            return cv2.cvtColor((pred * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
-
-        acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
-        weight = np.zeros((out_h, out_w, 1), dtype=np.float32)
+            pred = self._infer_tile_rgb(rgb, tile_h, tile_w)
+            if pred.shape[1] != out_w or pred.shape[0] != out_h:
+                interp = cv2.INTER_AREA if out_w < pred.shape[1] else cv2.INTER_LANCZOS4
+                pred = cv2.resize(pred, (out_w, out_h), interpolation=interp)
+            if tile_progress_cb is not None:
+                tile_progress_cb(1, 1)
+            return cv2.cvtColor((np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
 
         ov_y = min(overlap, max(0, tile_h // 4))
         ov_x = min(overlap, max(0, tile_w // 4))
         step_y = max(1, tile_h - ov_y * 2)
         step_x = max(1, tile_w - ov_x * 2)
 
-        for y0 in range(0, h, step_y):
-            for x0 in range(0, w, step_x):
+        # 预计算去重后的行列切片，避免末尾重复计算同一块
+        def _build_ranges(length: int, tile_len: int, step: int) -> List[Tuple[int, int]]:
+            ranges: List[Tuple[int, int]] = []
+            for start in range(0, length, step):
+                end = min(length, start + tile_len)
+                eff_start = max(0, end - tile_len)
+                if not ranges or ranges[-1] != (eff_start, end):
+                    ranges.append((eff_start, end))
+                if end >= length:
+                    break
+            return ranges
+
+        y_ranges = _build_ranges(h, tile_h, step_y)
+        x_ranges = _build_ranges(w, tile_w, step_x)
+        total_tiles = len(y_ranges) * len(x_ranges)
+        done_tiles = 0
+
+        scale_y = out_h / float(h)
+        scale_x = out_w / float(w)
+
+        def _map_span(s0: int, s1: int, total_src: int, total_dst: int, ratio: float) -> Tuple[int, int]:
+            d0 = 0 if s0 == 0 else int(round(s0 * ratio))
+            d1 = total_dst if s1 >= total_src else int(round(s1 * ratio))
+            d0 = max(0, min(total_dst - 1, d0))
+            d1 = max(d0 + 1, min(total_dst, d1))
+            return d0, d1
+
+        row_spans = [_map_span(y0, y1, h, out_h, scale_y) for (y0, y1) in y_ranges]
+        col_spans = [_map_span(x0, x1, w, out_w, scale_x) for (x0, x1) in x_ranges]
+
+        use_strip = (out_h * out_w) > STRIP_REDUCE_THRESHOLD_PIXELS
+        if not use_strip:
+            acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
+            weight = np.zeros((out_h, out_w, 1), dtype=np.float32)
+            for (y0_eff, y1), (oy0, oy1) in zip(y_ranges, row_spans):
+                th = oy1 - oy0
+                wy = np.hanning(th + 2)[1:-1] if th > 4 else np.ones(th, dtype=np.float32)
+                for (x0_eff, x1), (ox0, ox1) in zip(x_ranges, col_spans):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("任务已取消")
+                    pred = self._infer_tile_rgb(rgb[y0_eff:y1, x0_eff:x1], tile_h, tile_w)
+                    tw = ox1 - ox0
+                    if pred.shape[0] != th or pred.shape[1] != tw:
+                        interp = cv2.INTER_AREA if tw < pred.shape[1] else cv2.INTER_LANCZOS4
+                        pred = cv2.resize(pred, (tw, th), interpolation=interp)
+                    wx = np.hanning(tw + 2)[1:-1] if tw > 4 else np.ones(tw, dtype=np.float32)
+                    w2d = (np.outer(wy, wx) + 0.05).astype(np.float32)[:, :, None]
+                    acc[oy0:oy1, ox0:ox1] += pred * w2d
+                    weight[oy0:oy1, ox0:ox1] += w2d
+                    done_tiles += 1
+                    if tile_progress_cb is not None:
+                        tile_progress_cb(done_tiles, total_tiles)
+            res = np.clip(acc / np.maximum(weight, 1e-6), 0.0, 1.0)
+            return cv2.cvtColor((res * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+        # 超大目标图（> 24 MP）走滑动行条带归约：仅保留未完成重叠行的 float32 缓冲，省 80%+ 内存
+        out_bgr = np.empty((out_h, out_w, 3), dtype=np.uint8)
+        strip_y0 = 0
+        strip_acc = np.zeros((0, out_w, 3), dtype=np.float32)
+        strip_wgt = np.zeros((0, out_w, 1), dtype=np.float32)
+
+        for ri, ((y0_eff, y1), (oy0, oy1)) in enumerate(zip(y_ranges, row_spans)):
+            # 扩展当前滑动条带底部以容纳本行输出 [oy0, oy1)
+            cur_end = strip_y0 + strip_acc.shape[0]
+            if oy1 > cur_end:
+                add_rows = oy1 - cur_end
+                strip_acc = np.concatenate([strip_acc, np.zeros((add_rows, out_w, 3), dtype=np.float32)], axis=0)
+                strip_wgt = np.concatenate([strip_wgt, np.zeros((add_rows, out_w, 1), dtype=np.float32)], axis=0)
+
+            th = oy1 - oy0
+            wy = np.hanning(th + 2)[1:-1] if th > 4 else np.ones(th, dtype=np.float32)
+            ly0, ly1 = oy0 - strip_y0, oy1 - strip_y0
+
+            for (x0_eff, x1), (ox0, ox1) in zip(x_ranges, col_spans):
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("任务已取消")
-                y1 = min(h, y0 + tile_h)
-                x1 = min(w, x0 + tile_w)
-                y0_eff = max(0, y1 - tile_h)
-                x0_eff = max(0, x1 - tile_w)
-
-                tile = rgb[y0_eff:y1, x0_eff:x1]
-                valid_h, valid_w = tile.shape[:2]
-                pad_b = max(0, tile_h - valid_h) if self.fixed_h is not None else 0
-                pad_r = max(0, tile_w - valid_w) if self.fixed_w is not None else 0
-                if pad_b > 0 or pad_r > 0:
-                    tile_in = cv2.copyMakeBorder(tile, 0, pad_b, 0, pad_r, borderType=cv2.BORDER_REFLECT_101)
-                else:
-                    tile_in = tile
-
-                inp = self._make_tensor(tile_in)
-                pred_full = self._extract_hwc(self.session.run([self.output_name], {self.input_name: inp})[0])
-                pred = pred_full[: valid_h * sc, : valid_w * sc]
-
-                th, tw = pred.shape[:2]
-                wy = np.hanning(th + 2)[1:-1] if th > 4 else np.ones(th)
-                wx = np.hanning(tw + 2)[1:-1] if tw > 4 else np.ones(tw)
+                pred = self._infer_tile_rgb(rgb[y0_eff:y1, x0_eff:x1], tile_h, tile_w)
+                tw = ox1 - ox0
+                if pred.shape[0] != th or pred.shape[1] != tw:
+                    interp = cv2.INTER_AREA if tw < pred.shape[1] else cv2.INTER_LANCZOS4
+                    pred = cv2.resize(pred, (tw, th), interpolation=interp)
+                wx = np.hanning(tw + 2)[1:-1] if tw > 4 else np.ones(tw, dtype=np.float32)
                 w2d = (np.outer(wy, wx) + 0.05).astype(np.float32)[:, :, None]
+                strip_acc[ly0:ly1, ox0:ox1] += pred * w2d
+                strip_wgt[ly0:ly1, ox0:ox1] += w2d
+                done_tiles += 1
+                if tile_progress_cb is not None:
+                    tile_progress_cb(done_tiles, total_tiles)
 
-                oy0, ox0 = y0_eff * sc, x0_eff * sc
-                acc[oy0 : oy0 + th, ox0 : ox0 + tw] += pred * w2d
-                weight[oy0 : oy0 + th, ox0 : ox0 + tw] += w2d
+            # 下一行起始 oy0 之前的行不再被任何后续分块写入，立即归约成 uint8 释放 float32 内存
+            finalize_to = row_spans[ri + 1][0] if (ri + 1 < len(row_spans)) else out_h
+            if finalize_to > strip_y0:
+                n_commit = finalize_to - strip_y0
+                part_rgb = np.clip(
+                    strip_acc[:n_commit] / np.maximum(strip_wgt[:n_commit], 1e-6), 0.0, 1.0
+                )
+                out_bgr[strip_y0:finalize_to] = cv2.cvtColor(
+                    (part_rgb * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR
+                )
+                strip_acc = strip_acc[n_commit:]
+                strip_wgt = strip_wgt[n_commit:]
+                strip_y0 = finalize_to
 
-        res = np.clip(acc / np.maximum(weight, 1e-6), 0.0, 1.0)
-        return cv2.cvtColor((res * 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        return out_bgr
 
 
 def apply_flat_region_artifact_guard(
@@ -465,6 +588,17 @@ def apply_flat_region_artifact_guard(
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
+def _compute_target_size(w: int, h: int, scale_factor: float, ensure_even_size: bool = False) -> Tuple[int, int]:
+    """统一计算目标输出宽高（限制倍率在 1.0~4.0，并按需对齐偶数尺寸）。"""
+    sc = max(1.0, min(4.0, float(scale_factor)))
+    target_w = max(2, int(round(w * sc)))
+    target_h = max(2, int(round(h * sc)))
+    if ensure_even_size:
+        target_w -= target_w % 2
+        target_h -= target_h % 2
+    return max(2, target_w), max(2, target_h)
+
+
 def _finalize_scale_and_blend(
     orig_bgr: np.ndarray,
     ai_bgr: np.ndarray,
@@ -475,11 +609,7 @@ def _finalize_scale_and_blend(
 ) -> np.ndarray:
     """将 AI 超分重建图精准重采样至目标倍率，执行平坦区伪影守门员与自然融合。"""
     h, w = orig_bgr.shape[:2]
-    target_w = max(2, int(round(w * max(1.0, min(4.0, float(scale_factor))))))
-    target_h = max(2, int(round(h * max(1.0, min(4.0, float(scale_factor))))))
-    if ensure_even_size:
-        target_w -= target_w % 2
-        target_h -= target_h % 2
+    target_w, target_h = _compute_target_size(w, h, scale_factor, ensure_even_size=ensure_even_size)
 
     if ai_bgr.shape[1] != target_w or ai_bgr.shape[0] != target_h:
         interp = cv2.INTER_AREA if (target_w < ai_bgr.shape[1]) else cv2.INTER_LANCZOS4
@@ -490,7 +620,10 @@ def _finalize_scale_and_blend(
     guard = max(0.0, min(1.0, float(artifact_guard)))
     blend = max(0.0, min(1.0, float(ai_blend)))
     if guard > 1e-3 or blend < 0.995:
-        base_up = cv2.resize(orig_bgr, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+        if target_w == w and target_h == h:
+            base_up = orig_bgr
+        else:
+            base_up = cv2.resize(orig_bgr, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
         if guard > 1e-3:
             ai_out = apply_flat_region_artifact_guard(base_up, ai_out, strength=guard)
         if blend < 0.995:
@@ -519,13 +652,59 @@ def _resolve_runner_and_tile(
     meta = AI_MODELS[mkey]
     builtin_p = get_builtin_model_path(mkey, media_type=media_type)
     if builtin_p.is_file():
-        # 内置模型强制校验 SHA-256，篡改直接拦截抛 IntegrityError
-        runner = get_cached_onnx_runner(str(builtin_p), verify_builtin=True)
+        # 内置模型强制校验 SHA-256，并传入已知原生倍率跳过冷启动无意义 dummy 推理
+        known_sc = int(meta.get("native_scale", 4))
+        runner = get_cached_onnx_runner(str(builtin_p), verify_builtin=True, known_scale=known_sc)
         tile_sz = int(meta.get("tile_size", 256))
         overlap = int(meta.get("overlap", 16))
         return runner, f"{runner.provider_label} ({mkey})", tile_sz, overlap
 
     return None, "Lanczos4 插值兜底（请运行 python setup_engines.py 下载新一代模型）", 256, 16
+
+
+def enhance_frame_raw_with_engine(
+    img_bgr: np.ndarray,
+    params: EnhanceParams,
+    onnx_runner: Optional[OnnxSuperResRunner] = None,
+    ensure_even_size: bool = False,
+    fast_video_mode: bool = False,
+    cancel_event: Optional[threading.Event] = None,
+    media_type: Optional[str] = None,
+    tile_progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[np.ndarray, np.ndarray, str]:
+    """执行新一代 AI 超分，同时返回 (原始 AI 目标分辨率输出, 后处理最终图, 引擎标签)，供交互预览零延迟调参。"""
+    eff_media = media_type or ("video" if fast_video_mode else "image")
+    runner, engine_label, tile_sz, overlap = _resolve_runner_and_tile(
+        params, onnx_runner=onnx_runner, media_type=eff_media
+    )
+
+    h, w = img_bgr.shape[:2]
+    tw, th = _compute_target_size(w, h, params.scale_factor, ensure_even_size=ensure_even_size)
+
+    if runner is not None:
+        ai_raw = runner.upscale(
+            img_bgr,
+            tile_size=tile_sz,
+            overlap=overlap,
+            cancel_event=cancel_event,
+            target_size=(tw, th),
+            tile_progress_cb=tile_progress_cb,
+        )
+        out = _finalize_scale_and_blend(
+            img_bgr,
+            ai_raw,
+            params.scale_factor,
+            params.ai_blend,
+            artifact_guard=params.artifact_guard,
+            ensure_even_size=ensure_even_size,
+        )
+        return ai_raw, out, engine_label
+
+    # 仅在本地模型尚未下载且未指定自定义模型时兜底，并如实汇报为 Lanczos4
+    out = cv2.resize(img_bgr, (tw, th), interpolation=cv2.INTER_LANCZOS4)
+    if tile_progress_cb is not None:
+        tile_progress_cb(1, 1)
+    return out, out, engine_label
 
 
 def enhance_frame_with_engine(
@@ -537,33 +716,19 @@ def enhance_frame_with_engine(
     fast_video_mode: bool = False,
     cancel_event: Optional[threading.Event] = None,
     media_type: Optional[str] = None,
+    tile_progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[np.ndarray, str]:
     """对单张图像/单帧执行新一代 AI 神经网络超分并返回 (结果图, 实际使用的引擎标签)。"""
-    eff_media = media_type or ("video" if fast_video_mode else "image")
-    runner, engine_label, tile_sz, overlap = _resolve_runner_and_tile(
-        params, onnx_runner=onnx_runner, media_type=eff_media
+    _, out, engine_label = enhance_frame_raw_with_engine(
+        img_bgr,
+        params,
+        onnx_runner=onnx_runner,
+        ensure_even_size=ensure_even_size,
+        fast_video_mode=fast_video_mode,
+        cancel_event=cancel_event,
+        media_type=media_type,
+        tile_progress_cb=tile_progress_cb,
     )
-
-    if runner is not None:
-        ai_raw = runner.upscale(img_bgr, tile_size=tile_sz, overlap=overlap, cancel_event=cancel_event)
-        out = _finalize_scale_and_blend(
-            img_bgr,
-            ai_raw,
-            params.scale_factor,
-            params.ai_blend,
-            artifact_guard=params.artifact_guard,
-            ensure_even_size=ensure_even_size,
-        )
-        return out, engine_label
-
-    # 仅在本地模型尚未下载且未指定自定义模型时兜底，并如实汇报为 Lanczos4
-    h, w = img_bgr.shape[:2]
-    tw = max(2, int(round(w * max(1.0, min(4.0, float(params.scale_factor))))))
-    th = max(2, int(round(h * max(1.0, min(4.0, float(params.scale_factor))))))
-    if ensure_even_size:
-        tw -= tw % 2
-        th -= th % 2
-    out = cv2.resize(img_bgr, (tw, th), interpolation=cv2.INTER_LANCZOS4)
     return out, engine_label
 
 
@@ -597,13 +762,13 @@ def process_image_enhance(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    """照片新一代 AI 超分与画质重塑入口（保留 Alpha 透明通道、平坦区反网纹、原子输出）。"""
+    """照片新一代 AI 超分与画质重塑入口（保留 Alpha 透明通道、分块实时进度、平坦区反网纹、原子输出）。"""
     t0 = time.perf_counter()
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("任务已取消")
 
     if progress_cb:
-        progress_cb(12.0, "读取原图...")
+        progress_cb(8.0, "读取原图...")
     img = imread_unicode(input_path, preserve_alpha=True)
     alpha_ch: Optional[np.ndarray] = None
     if img.ndim == 3 and img.shape[2] == 4:
@@ -613,13 +778,35 @@ def process_image_enhance(
         bgr_in = img
 
     if progress_cb:
-        progress_cb(32.0, "加载新一代照片 AI 神经网络模型...")
+        progress_cb(16.0, f"加载新一代照片 AI 模型 ({params.model_name})...")
+
+    t_infer = time.perf_counter()
+    last_rep = [0.0]
+
+    def _on_tile(done: int, total: int) -> None:
+        if not progress_cb:
+            return
+        now = time.perf_counter()
+        if done < total and (now - last_rep[0] < 0.20):
+            return
+        last_rep[0] = now
+        frac = done / max(1, total)
+        pct = 18.0 + frac * 68.0
+        elapsed = max(0.05, now - t_infer)
+        if done > 0 and done < total:
+            eta = elapsed * (total - done) / done
+            eta_txt = f" · 预计剩余 {eta:.0f}s" if eta >= 1.5 else ""
+        else:
+            eta_txt = ""
+        progress_cb(pct, f"AI 超分推理中 ({done}/{total} 块{eta_txt})")
+
     out_bgr, engine_label = enhance_frame_with_engine(
         bgr_in,
         params,
         ensure_even_size=False,
         cancel_event=cancel_event,
         media_type="image",
+        tile_progress_cb=_on_tile,
     )
 
     if alpha_ch is not None:
@@ -634,15 +821,32 @@ def process_image_enhance(
         raise InterruptedError("任务已取消")
 
     if progress_cb:
-        progress_cb(88.0, "保存 AI 超清图像...")
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    imwrite_unicode(output_path, out_img, quality=params.image_quality)
+        progress_cb(90.0, "原子保存 AI 超清图像...")
+    with staged_output_path(output_path) as staged_out:
+        imwrite_unicode(staged_out, out_img, quality=params.image_quality)
 
     dt = max(0.01, time.perf_counter() - t0)
     oh, ow = out_img.shape[:2]
     if progress_cb:
         progress_cb(100.0, f"完成 ({ow}×{oh} · {dt:.2f}s · {engine_label})")
     return engine_label
+
+
+def _select_video_enhance_audio_args(input_path: str, output_format: str, audio_mode: str) -> List[str]:
+    """根据输入封装与目标容器安全选择音频参数，防止 WebM/AVI 等跨容器 -c:a copy 封装崩溃。"""
+    if audio_mode == "mute":
+        return ["-an"]
+    dst_fmt = output_format.lower()
+    src_ext = Path(input_path).suffix.lower().lstrip(".")
+    if dst_fmt == "webm":
+        if audio_mode == "copy" and src_ext == "webm":
+            return ["-c:a", "copy"]
+        return ["-c:a", "libopus", "-b:a", "128k"]
+    if audio_mode == "copy":
+        # MKV 兼容绝大多数音频编码；MP4/MOV 仅在源本身是 MP4/MOV/M4V 时直接流复制，其余安全转 AAC
+        if dst_fmt == "mkv" or src_ext in ("mp4", "mov", "m4v"):
+            return ["-c:a", "copy"]
+    return ["-c:a", "aac", "-b:a", "192k"]
 
 
 def compute_adaptive_enhance_batch_size(
@@ -686,10 +890,7 @@ def process_video_enhance(
         total_frames = stream.estimated_frames or info.frame_count
 
         scale = max(1.0, min(4.0, float(params.scale_factor)))
-        out_w = max(2, int(round(src_w * scale)))
-        out_h = max(2, int(round(src_h * scale)))
-        out_w -= out_w % 2
-        out_h -= out_h % 2
+        out_w, out_h = _compute_target_size(src_w, src_h, scale, ensure_even_size=True)
 
         enc = resolve_video_encoder(params.video_codec, caps, hw_settings, quality_crf=params.quality_crf)
         color_args = build_color_metadata_args(info, preserve_hdr=False)
@@ -744,7 +945,7 @@ def process_video_enhance(
                 cmd += list(enc["args"])
                 cmd += color_args
                 if has_audio:
-                    cmd += ["-c:a", "copy"]
+                    cmd += _select_video_enhance_audio_args(input_path, params.output_format, params.audio_mode)
                 else:
                     cmd += ["-an"]
                 if params.output_format.lower() in ("mp4", "mov"):
@@ -773,7 +974,13 @@ def process_video_enhance(
                         break
 
                     if runner is not None:
-                        ai_raw = runner.upscale(fr, tile_size=tile_sz, overlap=overlap, cancel_event=cancel_event)
+                        ai_raw = runner.upscale(
+                            fr,
+                            tile_size=tile_sz,
+                            overlap=overlap,
+                            cancel_event=cancel_event,
+                            target_size=(out_w, out_h),
+                        )
                         out_fr = _finalize_scale_and_blend(
                             fr,
                             ai_raw,

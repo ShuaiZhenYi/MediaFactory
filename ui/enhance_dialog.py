@@ -1,4 +1,4 @@
-"""新一代照片 / 视频双轨 AI 神经网络画质与分辨率增强工作台（DAT-2 / RealPLKSR / SPAN + 实时 10x 对比）。"""
+"""新一代照片 / 视频双轨 AI 神经网络画质与分辨率增强工作台（DAT-2 / RealPLKSR / SPAN + 高清 1:1 实时对比）。"""
 
 from __future__ import annotations
 
@@ -33,8 +33,10 @@ from core.enhance_ops import (
     DEFAULT_PHOTO_MODEL,
     DEFAULT_VIDEO_MODEL,
     EnhanceParams,
+    _compute_target_size,
+    _finalize_scale_and_blend,
     detect_onnx_acceleration_summary,
-    enhance_frame_with_engine,
+    enhance_frame_raw_with_engine,
     get_models_for_media,
     is_superres_model_available,
 )
@@ -43,9 +45,10 @@ from .interactive_canvas import CompareCanvas
 
 
 class _AiPreviewWorker(QThread):
-    """后台运行与导出完全一致的新一代 ONNX 超分引擎生成预览图，不卡 UI。"""
+    """后台运行与导出完全一致的新一代 ONNX 超分引擎生成高清预览，支持分块进度与秒级调参缓存。"""
 
-    done = Signal(int, object, str)  # seq, proc_bgr, info_text
+    progress = Signal(int, int, int)  # seq, done_tiles, total_tiles
+    done = Signal(int, object, object, str, float)  # seq, ai_raw, proc_bgr, engine_info, preview_scale
     failed = Signal(int, str)
 
     def __init__(self, seq: int, src_bgr: np.ndarray, params: EnhanceParams, media_type: str) -> None:
@@ -61,17 +64,23 @@ class _AiPreviewWorker(QThread):
 
         t0 = time.perf_counter()
         try:
-            out, engine_label = enhance_frame_with_engine(
+            def _on_tile(done_t: int, total_t: int) -> None:
+                if not self.cancel_event.is_set():
+                    self.progress.emit(self._seq, done_t, total_t)
+
+            ai_raw, out, engine_label = enhance_frame_raw_with_engine(
                 self._src,
                 self._params,
                 ensure_even_size=False,
                 cancel_event=self.cancel_event,
                 media_type=self._media_type,
+                tile_progress_cb=_on_tile,
             )
             if self.cancel_event.is_set():
                 return
             dt = time.perf_counter() - t0
-            self.done.emit(self._seq, out, f"{engine_label} 预览完成 ({dt:.2f}s · {out.shape[1]}×{out.shape[0]})")
+            info = f"{engine_label} 预览完成 ({dt:.2f}s · 预览 {out.shape[1]}×{out.shape[0]})"
+            self.done.emit(self._seq, ai_raw, out, info, float(self._params.scale_factor))
         except InterruptedError:
             return
         except Exception as exc:
@@ -82,18 +91,32 @@ class _AiPreviewWorker(QThread):
 class EnhanceDialog(QDialog):
     """新一代照片 / 视频双轨 AI 画质增强与超分辨率工作台。"""
 
+    _REGION_CHOICES: List[Tuple[str, str]] = [
+        ("中心细节区", "center"),
+        ("左上角", "tl"),
+        ("右上角", "tr"),
+        ("左下角", "bl"),
+        ("右下角", "br"),
+    ]
+
     def __init__(self, initial_files: Optional[List[str]] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("画质与分辨率增强")
-        self.resize(1180, 760)
+        self.resize(1200, 780)
 
         self._files: List[str] = []
         self._media_type = "image"
         self._frame_bgr: Optional[np.ndarray] = None
         self._preview_src: Optional[np.ndarray] = None
+        self._preview_is_crop: bool = False
+        self._preview_region_text: str = ""
+        self._last_ai_raw: Optional[np.ndarray] = None
+        self._last_ai_scale: float = 0.0
+        self._last_ai_info: str = ""
         self._worker: Optional[_AiPreviewWorker] = None
         self._retired_workers: List[QThread] = []
         self._preview_seq: int = 0
+        _, self._has_gpu = detect_onnx_acceleration_summary()
 
         self.result_tasks: List[Tuple[str, str, str, object, str]] = []
         self.run_immediately = False
@@ -157,7 +180,7 @@ class EnhanceDialog(QDialog):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(12)
 
-        # 左侧：文件栏 + 10x 滚轮前后对比画布 + 视频时间轴
+        # 左侧：文件栏 + 10x 滚轮前后对比画布 + 视频时间轴 + 预览模式栏
         left = QVBoxLayout()
         top = QHBoxLayout()
         self.file_label = QLabel("未选择文件（可直接将图片或视频拖入下方画布）")
@@ -195,15 +218,33 @@ class EnhanceDialog(QDialog):
         self.video_bar.setVisible(False)
         left.addWidget(self.video_bar)
 
-        bar_bot = QHBoxLayout()
-        self.res_banner = QLabel("照片默认 DAT-2 旗舰模型 · 视频默认 SPAN 均衡模型 · 滚轮放大至 1000% 细看纹理")
-        self.res_banner.setObjectName("HeaderInfo")
+        pv_ctrl = QHBoxLayout()
+        pv_ctrl.addWidget(QLabel("预览清晰度模式:"))
+        self.preview_mode_combo = QComboBox()
+        self.preview_mode_combo.addItem("1:1 原始像素细节切片（高清不糊 · 推荐）", "crop_1to1")
+        self.preview_mode_combo.addItem("整图缩放预览（全局构图）", "full_fit")
+        self.preview_mode_combo.currentIndexChanged.connect(self._on_preview_mode_changed)
+        pv_ctrl.addWidget(self.preview_mode_combo)
+
+        self.region_lbl = QLabel("切片位置:")
+        self.region_combo = QComboBox()
+        for r_label, r_key in self._REGION_CHOICES:
+            self.region_combo.addItem(r_label, r_key)
+        self.region_combo.currentIndexChanged.connect(self._on_preview_mode_changed)
+        pv_ctrl.addWidget(self.region_lbl)
+        pv_ctrl.addWidget(self.region_combo)
+        pv_ctrl.addStretch(1)
+
         btn_rst = QPushButton("复位缩放 (100%)")
         btn_rst.setObjectName("SecondaryBtn")
         btn_rst.clicked.connect(self.canvas.reset_view)
-        bar_bot.addWidget(self.res_banner, 1)
-        bar_bot.addWidget(btn_rst)
-        left.addLayout(bar_bot)
+        pv_ctrl.addWidget(btn_rst)
+        left.addLayout(pv_ctrl)
+
+        self.res_banner = QLabel("照片默认高精度模型 · 视频默认 SPAN 均衡模型 · 1:1 细节预览清晰直观")
+        self.res_banner.setObjectName("HeaderInfo")
+        self.res_banner.setWordWrap(True)
+        left.addWidget(self.res_banner)
         root.addLayout(left, 3)
 
         # 右侧：AI 引擎状态 + 双轨模型与反假纹配置
@@ -221,9 +262,15 @@ class EnhanceDialog(QDialog):
             st_title.setStyleSheet(
                 f"font-size: 13px; font-weight: 700; color: {'#10B981' if has_gpu else '#3B82F6'};"
             )
+            cpu_hint = (
+                ""
+                if has_gpu
+                else "\n提示：当前为 CPU 模式，照片已优先选中高速 RealPLKSR（快约 12 倍）；安装 onnxruntime-directml 可开启显卡加速。"
+            )
             st_desc = QLabel(
                 f"推理后端：{accel_txt}\n"
-                "照片默认 DAT-2 / RealPLKSR 追求真实质感；视频默认 NTIRE 2024 冠军 SPAN 兼顾高清与极速，并内置平坦区防假纹保护。"
+                "照片轨（DAT-2 / RealPLKSR）追求自然实拍细节；视频轨（SPAN）兼顾高清与极速，并内置平坦区防假纹保护。"
+                f"{cpu_hint}"
             )
         else:
             st_title = QLabel("未检测到本地新一代 ONNX 模型")
@@ -259,7 +306,7 @@ class EnhanceDialog(QDialog):
         self.scale_combo.addItem("3.0x 三倍超清放大", 3.0)
         self.scale_combo.addItem("4.0x 四倍极限超清放大", 4.0)
         self.scale_combo.setCurrentIndex(1)
-        self.scale_combo.currentIndexChanged.connect(self._update_res_text)
+        self.scale_combo.currentIndexChanged.connect(self._on_scale_changed)
         form.addRow("目标分辨率倍率:", self.scale_combo)
 
         self.guard_spin = QDoubleSpinBox()
@@ -267,6 +314,7 @@ class EnhanceDialog(QDialog):
         self.guard_spin.setSingleStep(0.10)
         self.guard_spin.setValue(0.65)
         self.guard_spin.setToolTip("保护光滑门板/白墙不出现错误网纹，同时完整保留门锁、文字、毛发等真实边缘细节（0=关闭，推荐 0.65）")
+        self.guard_spin.valueChanged.connect(self._on_postprocess_param_changed)
         form.addRow("平坦区防假纹保护:", self.guard_spin)
 
         self.blend_spin = QDoubleSpinBox()
@@ -274,6 +322,7 @@ class EnhanceDialog(QDialog):
         self.blend_spin.setSingleStep(0.05)
         self.blend_spin.setValue(1.00)
         self.blend_spin.setToolTip("1.0 为纯 AI 重建；调至 0.80~0.92 可混入部分原始胶片质感")
+        self.blend_spin.valueChanged.connect(self._on_postprocess_param_changed)
         form.addRow("AI 重建融合强度:", self.blend_spin)
 
         right.addWidget(ai_box)
@@ -286,8 +335,12 @@ class EnhanceDialog(QDialog):
         btn_onnx = QPushButton("浏览...")
         btn_onnx.setObjectName("SecondaryBtn")
         btn_onnx.clicked.connect(self._pick_onnx)
+        btn_onnx_clr = QPushButton("清除")
+        btn_onnx_clr.setObjectName("SecondaryBtn")
+        btn_onnx_clr.clicked.connect(self._clear_onnx)
         ol.addWidget(self.onnx_edit, 1)
         ol.addWidget(btn_onnx)
+        ol.addWidget(btn_onnx_clr)
         right.addWidget(onnx_box)
 
         # 输出设置
@@ -322,6 +375,14 @@ class EnhanceDialog(QDialog):
         right.addLayout(btns)
         root.addLayout(right, 1)
 
+    def _preferred_default_model(self, media_type: str) -> str:
+        if media_type == "video":
+            return DEFAULT_VIDEO_MODEL
+        # 有 GPU 时默认照片旗舰 DAT-2；纯 CPU 模式下默认高速高质量 RealPLKSR（快约 12 倍且无伪影）
+        if self._has_gpu:
+            return DEFAULT_PHOTO_MODEL
+        return "purephoto-realplksr"
+
     def _populate_models_for_media(self, media_type: str) -> None:
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
@@ -329,7 +390,7 @@ class EnhanceDialog(QDialog):
         for mkey, meta in get_models_for_media(media_type):
             tag = "[推荐] " if meta.get("media_kind") == want_kind else "[跨类可选] "
             self.model_combo.addItem(f"{tag}{meta['label']}", mkey)
-        default_key = DEFAULT_VIDEO_MODEL if media_type == "video" else DEFAULT_PHOTO_MODEL
+        default_key = self._preferred_default_model(media_type)
         idx = self.model_combo.findData(default_key)
         if idx >= 0:
             self.model_combo.setCurrentIndex(idx)
@@ -341,6 +402,80 @@ class EnhanceDialog(QDialog):
             else "当前模式：照片画质优化（DAT-2 / RealPLKSR 最高画质优先）"
         )
         self.model_combo.blockSignals(False)
+
+    def _prepare_preview_source(self, reset_zoom: bool = False) -> None:
+        """基于原帧构建清晰预览源：默认 1:1 原始像素细节切片（绝不压成马赛克），也支持高清整图预览。"""
+        if self._frame_bgr is None:
+            return
+        h, w = self._frame_bgr.shape[:2]
+        mode = str(self.preview_mode_combo.currentData() or "crop_1to1")
+        region = str(self.region_combo.currentData() or "center")
+        self.region_lbl.setVisible(mode == "crop_1to1")
+        self.region_combo.setVisible(mode == "crop_1to1")
+
+        # 清除旧模型推理缓存（预览源已变更）
+        self._last_ai_raw = None
+        self._last_ai_scale = 0.0
+
+        if mode == "crop_1to1":
+            if self._media_type == "video":
+                crop_lim = 640 if self._has_gpu else 384
+            else:
+                cur_m = str(self.model_combo.currentData() or "")
+                is_heavy_dat = "dat2" in cur_m
+                if self._has_gpu:
+                    crop_lim = 512
+                else:
+                    crop_lim = 192 if is_heavy_dat else 320
+
+            if w <= crop_lim and h <= crop_lim:
+                self._preview_src = self._frame_bgr.copy()
+                self._preview_is_crop = False
+                self._preview_region_text = f"1:1 原始全图 ({w}×{h})"
+            else:
+                cw = min(w, crop_lim)
+                ch = min(h, crop_lim)
+                if region == "tl":
+                    x0, y0 = 0, 0
+                elif region == "tr":
+                    x0, y0 = w - cw, 0
+                elif region == "bl":
+                    x0, y0 = 0, h - ch
+                elif region == "br":
+                    x0, y0 = w - cw, h - ch
+                else:
+                    x0, y0 = (w - cw) // 2, (h - ch) // 2
+                self._preview_src = self._frame_bgr[y0 : y0 + ch, x0 : x0 + cw].copy()
+                self._preview_is_crop = True
+                self._preview_region_text = f"1:1 原始细节切片 ({cw}×{ch} @ 原图 {w}×{h})"
+        else:
+            if self._media_type == "video":
+                max_side = 960.0 if self._has_gpu else 540.0
+            else:
+                cur_m = str(self.model_combo.currentData() or "")
+                is_heavy_dat = "dat2" in cur_m
+                if self._has_gpu:
+                    max_side = 768.0
+                else:
+                    max_side = 256.0 if is_heavy_dat else 448.0
+            sc = min(1.0, max_side / max(h, w))
+            if sc < 1.0:
+                self._preview_src = cv2.resize(
+                    self._frame_bgr, (max(2, int(round(w * sc))), max(2, int(round(h * sc)))), interpolation=cv2.INTER_AREA
+                )
+            else:
+                self._preview_src = self._frame_bgr.copy()
+            self._preview_is_crop = False
+            ph, pw = self._preview_src.shape[:2]
+            self._preview_region_text = f"整图缩放预览 ({pw}×{ph} ← 原图 {w}×{h})"
+
+        self.canvas.set_images(self._preview_src, self._preview_src, reset_zoom=reset_zoom)
+
+    def _on_preview_mode_changed(self) -> None:
+        if self._frame_bgr is None:
+            return
+        self._prepare_preview_source(reset_zoom=True)
+        self._run_ai_preview()
 
     def _pick_files(self) -> None:
         img_pat = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))
@@ -355,22 +490,70 @@ class EnhanceDialog(QDialog):
         p, _ = QFileDialog.getOpenFileName(self, "选择本地 ONNX 模型", "", "ONNX 模型 (*.onnx)")
         if p:
             self.onnx_edit.setText(p)
+            self._last_ai_raw = None
             if self._preview_src is not None:
                 self._run_ai_preview()
+
+    def _clear_onnx(self) -> None:
+        if not self.onnx_edit.text().strip():
+            return
+        self.onnx_edit.clear()
+        self._last_ai_raw = None
+        if self._preview_src is not None:
+            self._run_ai_preview()
 
     def _on_model_changed(self) -> None:
         key = str(self.model_combo.currentData())
         if key in AI_MODELS:
             self.model_desc_lbl.setText(str(AI_MODELS[key]["desc"]))
-        if self._preview_src is not None:
+        # 主动切换内置模型时清空旧的自定义路径，避免被隐藏路径劫持
+        if self.onnx_edit.text().strip():
+            self.onnx_edit.clear()
+        self._last_ai_raw = None
+        if self._frame_bgr is not None:
+            self._prepare_preview_source(reset_zoom=False)
             self._run_ai_preview()
+
+    def _on_scale_changed(self) -> None:
+        if self._frame_bgr is None or self._preview_src is None:
+            return
+        self._update_res_text()
+        want_pv_scale = min(2.0, float(self.scale_combo.currentData()))
+        # 若已有不低于目标倍率的 AI 原始缓存，直接 0 毫秒实时重算，无需重跑神经网络
+        if self._last_ai_raw is not None and self._last_ai_scale >= want_pv_scale - 1e-6:
+            self._reapply_postprocess_cached()
+        else:
+            self._run_ai_preview()
+
+    def _on_postprocess_param_changed(self) -> None:
+        """调整平坦区防假纹强度或 AI 融合强度时，利用已缓存的 AI 原始输出 0 毫秒秒刷新对比图！"""
+        if self._last_ai_raw is not None and self._preview_src is not None:
+            self._reapply_postprocess_cached()
+
+    def _reapply_postprocess_cached(self) -> None:
+        if self._last_ai_raw is None or self._preview_src is None:
+            return
+        p = self.build_params()
+        pv_scale = min(2.0, p.scale_factor)
+        out = _finalize_scale_and_blend(
+            self._preview_src,
+            self._last_ai_raw,
+            pv_scale,
+            p.ai_blend,
+            artifact_guard=p.artifact_guard,
+            ensure_even_size=False,
+        )
+        self.canvas.set_processed_image(out)
+        self._update_res_text(prefix=f"✅ {self._last_ai_info} · 已实时更新防假纹({p.artifact_guard:.2f})/融合({p.ai_blend:.2f})")
 
     def _load_files(self, files: List[str]) -> None:
         first = files[0]
         mtype = classify_media(first)
         if mtype not in ("image", "video"):
             return
-        self._files = [f for f in files if classify_media(f) == mtype]
+        matched = [f for f in files if classify_media(f) == mtype]
+        skipped = len(files) - len(matched)
+        self._files = matched
         self._media_type = mtype
 
         try:
@@ -400,21 +583,16 @@ class EnhanceDialog(QDialog):
             return
 
         h, w = self._frame_bgr.shape[:2]
-        _, has_gpu = detect_onnx_acceleration_summary()
-        # 有 DirectML/CUDA GPU 时高清快速预览；纯 CPU 模式下对重型照片模型缩至单 tile 保证秒级响应与优雅退出
-        if mtype == "video":
-            max_side = 960.0 if has_gpu else 480.0
-        else:
-            max_side = 640.0 if has_gpu else 128.0
-        scale = min(1.0, max_side / max(h, w))
-        self._preview_src = (
-            cv2.resize(self._frame_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-            if scale < 1.0
-            else self._frame_bgr
-        )
+        # 高分辨率照片（>= 2400px）默认推荐 1.0x 原分辨率画质重塑，避免无意导出百兆超大图，用户可随时切回 2x/4x
+        if mtype == "image" and max(h, w) >= 2400:
+            self.scale_combo.blockSignals(True)
+            self.scale_combo.setCurrentIndex(0)
+            self.scale_combo.blockSignals(False)
+
         extra = f" 等 {len(self._files)} 个文件" if len(self._files) > 1 else ""
-        self.file_label.setText(f"{'🎬' if mtype == 'video' else '🖼️'} {Path(first).name}{extra} ({w}×{h})")
-        self.canvas.set_images(self._preview_src, self._preview_src, reset_zoom=True)
+        skip_note = f"（已忽略 {skipped} 个不同类型文件）" if skipped > 0 else ""
+        self.file_label.setText(f"{'🎬' if mtype == 'video' else '🖼️'} {Path(first).name}{extra} ({w}×{h}){skip_note}")
+        self._prepare_preview_source(reset_zoom=True)
         self._run_ai_preview()
 
     def _reload_video_frame(self) -> None:
@@ -423,28 +601,26 @@ class EnhanceDialog(QDialog):
         try:
             self._frame_bgr, ts = extract_video_frame(self._files[0], self.frame_slider.value() / 100.0)
             self.frame_ts_lbl.setText(f"{ts:.1f}s")
-            h, w = self._frame_bgr.shape[:2]
-            scale = min(1.0, 960.0 / max(h, w))
-            self._preview_src = (
-                cv2.resize(self._frame_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-                if scale < 1.0
-                else self._frame_bgr
-            )
-            self.canvas.set_images(self._preview_src, self._preview_src)
+            self._prepare_preview_source(reset_zoom=False)
             self._run_ai_preview()
         except Exception:
             pass
 
-    def _update_res_text(self) -> None:
+    def _update_res_text(self, prefix: str = "") -> None:
         if self._frame_bgr is None:
             return
         h, w = self._frame_bgr.shape[:2]
         sc = float(self.scale_combo.currentData())
-        self.res_banner.setText(f"输出分辨率：{w}×{h} → {int(round(w * sc))}×{int(round(h * sc))} ({sc:g}x AI 超分)")
+        tw, th = _compute_target_size(w, h, sc, ensure_even_size=(self._media_type == "video"))
+        mp = (tw * th) / 1e6
+        head = f"{prefix} · " if prefix else ""
+        self.res_banner.setText(
+            f"{head}{self._preview_region_text} · 成品输出 {tw}×{th} ({mp:.1f} MP, {sc:g}x)"
+        )
 
     def build_params(self) -> EnhanceParams:
         return EnhanceParams(
-            model_name=str(self.model_combo.currentData() or (DEFAULT_VIDEO_MODEL if self._media_type == "video" else DEFAULT_PHOTO_MODEL)),
+            model_name=str(self.model_combo.currentData() or self._preferred_default_model(self._media_type)),
             scale_factor=float(self.scale_combo.currentData()),
             ai_blend=float(self.blend_spin.value()),
             artifact_guard=float(self.guard_spin.value()),
@@ -464,28 +640,33 @@ class EnhanceDialog(QDialog):
         self.btn_ai_preview.setEnabled(False)
         p_pv = self.build_params()
         if p_pv.onnx_model_path:
-            self.res_banner.setText(f"正在使用自定义 ONNX 模型 ({Path(p_pv.onnx_model_path).name}) 运行预览...")
+            self.res_banner.setText(f"正在使用自定义 ONNX 模型 ({Path(p_pv.onnx_model_path).name}) 生成 {self._preview_region_text}...")
         elif is_superres_model_available(p_pv.model_name, media_type=self._media_type):
-            self.res_banner.setText(f"正在运行新一代 ONNX 模型 ({p_pv.model_name}) 实时预览...")
+            self.res_banner.setText(f"正在运行新一代 ONNX 模型 ({p_pv.model_name}) 生成 {self._preview_region_text}...")
         else:
             self.res_banner.setText("未检测到本地 ONNX 模型，正在使用 Lanczos4 兜底预览...")
         p_pv.scale_factor = min(2.0, p_pv.scale_factor)
         self._worker = _AiPreviewWorker(seq, self._preview_src, p_pv, self._media_type)
+        self._worker.progress.connect(self._on_ai_preview_progress)
         self._worker.done.connect(self._on_ai_preview_done)
         self._worker.failed.connect(self._on_ai_preview_fail)
         self._worker.start()
 
-    def _on_ai_preview_done(self, seq: int, proc_bgr: np.ndarray, msg: str) -> None:
+    def _on_ai_preview_progress(self, seq: int, done_t: int, total_t: int) -> None:
+        if seq != self._preview_seq:
+            return
+        if total_t > 1:
+            self.res_banner.setText(f"AI 预览推理中 ({done_t}/{total_t} 块) · {self._preview_region_text}...")
+
+    def _on_ai_preview_done(self, seq: int, ai_raw: np.ndarray, proc_bgr: np.ndarray, msg: str, pv_scale: float) -> None:
         if seq != self._preview_seq:
             return
         self.btn_ai_preview.setEnabled(True)
+        self._last_ai_raw = ai_raw
+        self._last_ai_scale = pv_scale
+        self._last_ai_info = msg
         self.canvas.set_processed_image(proc_bgr)
-        if self._frame_bgr is not None:
-            h, w = self._frame_bgr.shape[:2]
-            sc = float(self.scale_combo.currentData())
-            self.res_banner.setText(f"✅ {msg} · 成品将输出 {int(round(w * sc))}×{int(round(h * sc))} · 滚轮放大看真实 AI 细节")
-        else:
-            self.res_banner.setText(f"✅ {msg}")
+        self._update_res_text(prefix=f"✅ {msg}")
 
     def _on_ai_preview_fail(self, seq: int, err: str) -> None:
         if seq != self._preview_seq:

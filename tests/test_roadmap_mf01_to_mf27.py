@@ -524,6 +524,70 @@ class TestRoadmapFixes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不支持当前媒体类型"):
             execute_pipeline(str(img_p), [vid_only_step], str(self.tmp_path / "out"), "png", HW_CPU)
 
+    def test_enhance_strip_reduce_progress_audio_and_1to1_preview(self) -> None:
+        """验证行条带内存归约零接缝等价性、分块进度回调、跨容器音频兼容及 1:1 清晰切片预览。"""
+        import core.enhance_ops as eo
+
+        good = self.tmp_path / "fixed32_x2_strip.onnx"
+        _make_fixed_onnx_x2(good, size=32, multi_input=False)
+        runner = get_cached_onnx_runner(str(good))
+
+        # 构造非对齐尺寸渐变测试图，对比「全图累加」与「行条带归约」输出应完全一致（误差 <= 1 灰度级）
+        img = np.zeros((75, 83, 3), dtype=np.uint8)
+        for y in range(75):
+            for x in range(83):
+                img[y, x] = ((x * 3) % 256, (y * 3) % 256, ((x + y) * 2) % 256)
+
+        progress_ticks: list[tuple[int, int]] = []
+        out_full = runner.upscale(
+            img, tile_size=32, overlap=8, target_size=(120, 100),
+            tile_progress_cb=lambda d, t: progress_ticks.append((d, t)),
+        )
+        self.assertEqual(out_full.shape, (100, 120, 3))
+        self.assertGreater(len(progress_ticks), 1)
+        self.assertEqual(progress_ticks[-1][0], progress_ticks[-1][1])
+
+        old_thr = eo.STRIP_REDUCE_THRESHOLD_PIXELS
+        try:
+            eo.STRIP_REDUCE_THRESHOLD_PIXELS = 1000  # 强制触发行条带归约路径
+            out_strip = runner.upscale(img, tile_size=32, overlap=8, target_size=(120, 100))
+        finally:
+            eo.STRIP_REDUCE_THRESHOLD_PIXELS = old_thr
+
+        self.assertEqual(out_strip.shape, out_full.shape)
+        self.assertLessEqual(int(np.max(np.abs(out_full.astype(np.int16) - out_strip.astype(np.int16)))), 1)
+
+        # 验证跨容器音频封装安全策略（WebM->MP4 必须转 AAC，MP4->WebM 必须转 libopus）
+        self.assertEqual(eo._select_video_enhance_audio_args("a.webm", "mp4", "copy"), ["-c:a", "aac", "-b:a", "192k"])
+        self.assertEqual(eo._select_video_enhance_audio_args("a.mp4", "webm", "copy"), ["-c:a", "libopus", "-b:a", "128k"])
+        self.assertEqual(eo._select_video_enhance_audio_args("a.mp4", "mp4", "copy"), ["-c:a", "copy"])
+        self.assertEqual(eo._select_video_enhance_audio_args("a.mp4", "mp4", "mute"), ["-an"])
+
+        # 验证 1:1 原始像素细节切片不把 2464x3280 照片压成 128px 糊图，且支持零延迟防假纹调参
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ui.enhance_dialog import EnhanceDialog
+
+        app = QApplication.instance() or QApplication([])
+        big_p = self.tmp_path / "phone_2464x3280.jpg"
+        big_img = np.random.randint(40, 210, (1200, 900, 3), dtype=np.uint8)
+        imwrite_unicode(str(big_p), big_img)
+
+        dlg = EnhanceDialog()
+        dlg._files = [str(big_p)]
+        dlg._media_type = "image"
+        dlg._frame_bgr = big_img
+        dlg._prepare_preview_source(reset_zoom=True)
+        assert dlg._preview_src is not None
+        # 1:1 切片必须和原图中心对应像素完全一致（零缩水发糊！）
+        ph, pw = dlg._preview_src.shape[:2]
+        self.assertGreaterEqual(min(ph, pw), 192)
+        cy0 = (1200 - ph) // 2
+        cx0 = (900 - pw) // 2
+        self.assertTrue(np.array_equal(dlg._preview_src, big_img[cy0 : cy0 + ph, cx0 : cx0 + pw]))
+        dlg.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
