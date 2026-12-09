@@ -176,7 +176,7 @@ python main.py            # Windows 也可双击 start.bat
 
 ### 阶段 3：P2 工程化、测试基建与边界补齐
 
-**目标**：让安装过程可复现、可校验，测试能自动发现并接入 CI，同时补齐标定初始化与任务链模板的边界问题。PR-6 可以在任意时间穿插推进，内部各项也可以拆成更小的 PR；其中 `core/enhance_ops.py`、`core/undistort.py`、`core/pipeline.py`、`ui/pipeline_dialog.py`、`setup_engines.py` 也被前两个阶段的 PR 改动，需要与对应 PR 协调合入顺序。
+**目标**：让安装过程可复现、可校验，测试能自动发现并接入 CI，同时补齐标定初始化与任务链模板的边界问题。PR-6 可以在任意时间穿插推进，内部各项也可以拆成更小的 PR；其中 `core/enhance_ops.py`、`core/undistort.py`、`core/pipeline.py`、`ui/pipeline_dialog.py`、`setup_engines.py` 也被前两个阶段的 PR 改动，需要与对应 PR 协调合入顺序。另外，PR-2 涉及的 `tests/verify_v6.py` 属于 PR-6（MF-27）的 `tests/` 整理范围，需要协调测试发现方式和回归用例的落点。
 
 #### PR-6：引擎校验、初始化线程安全、测试分层与文档对齐
 
