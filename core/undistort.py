@@ -1177,19 +1177,11 @@ def auto_estimate_distortion(
     eff_equiv35 = round(36.0 * eff_fscale, 1)
     eff_hfov = round(math.degrees(2.0 * math.atan(w0 / (2.0 * max(w0, h0) * eff_fscale))), 1)
 
-    # 严保直线原则：默认不自动开启会弯曲水平横线的全局 Panini (dxo_adaptive)！
-    # 仅在检测到靠边人脸且为广角视角时，自动启用「纯局部护脸」(portrait_mesh，背景 100% 保持直线不弯曲)
+    # 默认完全保直线（rectilinear）且不自动激活会拉伸边缘人物的形变模式；
+    # 用户需要时可主动选择「球极保角」或「局部护脸」来消除广角边缘拉伸
     face_boxes = detect_edge_face_boxes(img_bgr)
-    has_edge_face = any(
-        math.hypot(0.5 * (b[0] + b[2]) - 0.5, 0.5 * (b[1] + b[3]) - 0.5) >= 0.16
-        for b in face_boxes
-    )
-    if has_edge_face and (eff_equiv35 <= 26.0 or eff_hfov >= 68.0 or is_ultrawide_exif):
-        rec_vol = 0.45
-        rec_vol_mode = "portrait_mesh"
-    else:
-        rec_vol = 0.0
-        rec_vol_mode = "rectilinear"
+    rec_vol = 0.0
+    rec_vol_mode = "rectilinear"
 
     # 若命中 Lensfun 实验室实测库：物理级实测曲线（计入机身裁切系数换算）+ GeoCalib AI 移轴扶正！
     if lf_profile is not None and not cropped_mode:
@@ -1729,11 +1721,20 @@ def _forward_volume_projection(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """正向广角体积抗拉伸投影 (xr, yr) -> (xp, yp)。
 
-    - rectilinear / portrait_mesh: 背景严格保持直线投影（横竖斜线 100% 不弯曲！）
-      其中 portrait_mesh 仅在后续步骤对靠边人脸施加局部共形护脸。
-    - dxo_adaptive: 全局 Panini + 四角收敛体积压缩（保竖线笔直但会微弯水平横线，需用户显式选用）。
+    - rectilinear / portrait_mesh: 背景严格保持直线投影（横竖斜线 100% 不弯曲）。
+    - stereographic: 球极保角投影，局部圆 100% 保持正圆，解决广角合影边缘人被拉肥拉歪。
+    - dxo_adaptive: 全局 Panini + 四角收敛体积压缩（保竖线笔直但会微弯水平横线）。
     """
-    if mode != "dxo_adaptive" or d <= 1e-4:
+    if d <= 1e-4 or mode in ("rectilinear", "portrait_mesh"):
+        return xr, yr
+
+    if mode == "stereographic":
+        alpha = max(0.0, min(1.0, float(d)))
+        r2 = xr * xr + yr * yr
+        s = 2.0 / (1.0 + np.sqrt(np.maximum(1.0 + alpha * r2, 1e-8)))
+        return xr * s, yr * s
+
+    if mode != "dxo_adaptive":
         return xr, yr
 
     d_clamped = max(0.0, min(0.92, float(d)))
@@ -1757,8 +1758,17 @@ def _inverse_volume_projection(
     d: float,
     mode: str,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """高精度可逆广角体积反投影 (xp, yp) -> (xr, yr)，与正向误差 < 1e-6。"""
-    if mode != "dxo_adaptive" or d <= 1e-4:
+    """高精度可逆广角体积反投影 (xp, yp) -> (xr, yr)，与正向严格互逆。"""
+    if d <= 1e-4 or mode in ("rectilinear", "portrait_mesh"):
+        return xp, yp
+
+    if mode == "stereographic":
+        alpha = max(0.0, min(1.0, float(d)))
+        rp2 = xp * xp + yp * yp
+        denom = np.maximum(0.08, 1.0 - 0.25 * alpha * rp2)
+        return xp / denom, yp / denom
+
+    if mode != "dxo_adaptive":
         return xp, yp
 
     d_clamped = max(0.0, min(0.92, float(d)))
@@ -1774,7 +1784,7 @@ def _inverse_volume_projection(
     xr = sin_t / cos_t
     S = (d_clamped + 1.0) / (d_clamped + cos_t)
 
-    # 2. 3 步固定点迭代精确求逆纵向四角柔和压缩
+    # 2. 4 步固定点迭代精确求逆纵向四角柔和压缩
     y_base = yp / np.maximum(S * cos_t, 1e-5)
     alpha_v = 0.28 * d_clamped
     yr = y_base.copy()
@@ -1788,46 +1798,50 @@ def _inverse_volume_projection(
 def _apply_portrait_conformal_mesh(
     xr: np.ndarray,
     yr: np.ndarray,
-    rw: int,
-    rh: int,
     volume_fix: float,
-    subject_boxes: Sequence[Tuple[float, float, float, float]],
+    projected_centers_radii: Sequence[Tuple[float, float, float, float]],
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """内容感知人像/主体弹性共形护脸场：在靠近画面边缘的人脸/主体区域局部回弹至等比球极投影。"""
-    if not subject_boxes or volume_fix <= 1e-3:
+    """局部人像/主体抗各向异性拉伸逆映射（背景直线完全不动，仅把边缘被广角径向拉肥的人像压缩回正圆比例）。
+
+    数学方向：
+    广角针孔边缘径向相对拉长为 sec(theta) = sqrt(1 + r_c^2) > 1，
+    因此在逆映射（输出坐标 -> 源图坐标）中，必须使沿径向方向步进更密集 (lambda > 1)，
+    即 sr_delta = lambda * out_delta，才能在输出画幅上将拉肥拉斜的人像真实收窄回正。
+    """
+    if not projected_centers_radii or volume_fix <= 1e-3:
         return xr, yr
 
-    # 计算完整球极保角（Stereographic）逆投影作为局部护脸参考：
-    # Stereographic 是数学上唯一严格的保角共形广角投影（局部圆永远不变椭圆，人脸绝不拉肥！）
-    r_p2 = xr * xr + yr * yr
-    # 将当前针孔坐标温和拉回等立体角球极比例（系数由 volume_fix 控制）
-    stereo_factor = 1.0 / np.sqrt(1.0 + 0.42 * r_p2)
-    xr_s = xr * (1.0 - 0.55 * volume_fix * (1.0 - stereo_factor))
-    yr_s = yr * (1.0 - 0.30 * volume_fix * (1.0 - stereo_factor))
+    vf = max(0.0, min(1.0, float(volume_fix)))
+    shift_x = np.zeros_like(xr, dtype=np.float64)
+    shift_y = np.zeros_like(yr, dtype=np.float64)
 
-    # 为靠近画幅边缘的主体框构建平滑高斯权重场（画面正中心本来就无拉伸，权重自动为 0）
-    u_norm = np.linspace(0.0, 1.0, rw, dtype=np.float64)[None, :]
-    v_norm = np.linspace(0.0, 1.0, rh, dtype=np.float64)[:, None]
-    weight = np.zeros((rh, rw), dtype=np.float64)
-
-    for (x0, y0, x1, y1) in subject_boxes:
-        bx = 0.5 * (x0 + x1)
-        by = 0.5 * (y0 + y1)
-        edge_dist = math.hypot(bx - 0.5, by - 0.5)
-        if edge_dist < 0.12:
+    for (cx_c, cy_c, rx_c, ry_c) in projected_centers_radii:
+        r_c = math.hypot(cx_c, cy_c)
+        if r_c < 0.14:
             continue
-        sx = max(0.06, (x1 - x0) * 0.56)
-        sy = max(0.06, (y1 - y0) * 0.56)
-        strength = min(1.0, (edge_dist - 0.12) / 0.25)
-        g = strength * np.exp(-0.5 * (((u_norm - bx) / sx) ** 2 + ((v_norm - by) / sy) ** 2))
-        weight = np.maximum(weight, g)
+        ux = cx_c / r_c
+        uy = cy_c / r_c
+        radial_stretch = math.sqrt(1.0 + r_c * r_c)
+        lam = 1.0 + vf * min(0.55, radial_stretch - 1.0)
+        if lam <= 1.002:
+            continue
 
-    if float(np.max(weight)) < 1e-3:
-        return xr, yr
+        # 覆盖头+颈+肩部，过渡光滑绝不制造局部褶皱或撕裂
+        sigma_x = max(0.14, rx_c * 1.65)
+        sigma_y = max(0.18, ry_c * 2.10)
+        cy_body = cy_c + 0.30 * ry_c
 
-    xr_out = xr * (1.0 - weight) + xr_s * weight
-    yr_out = yr * (1.0 - weight) + yr_s * weight
-    return xr_out, yr_out
+        dx = xr - cx_c
+        dy_c = yr - cy_c
+        dy_body = yr - cy_body
+        w = np.exp(-0.5 * ((dx / sigma_x) ** 2 + (dy_body / sigma_y) ** 2))
+        delta_u = dx * ux + dy_c * uy
+        # lambda > 1：向径向外侧扩展采样，输出图中人脸径向宽度真实收缩 1/lambda 倍！
+        factor = w * (lam - 1.0) * delta_u
+        shift_x += factor * ux
+        shift_y += factor * uy
+
+    return xr + shift_x, yr + shift_y
 
 
 def _project_source_pixel_to_canonical(
@@ -1937,9 +1951,24 @@ def build_undistort_maps(
     # Step A：逆 DxO 广角体积修复
     xr, yr = _inverse_volume_projection(xp, yp, params.volume_fix, params.volume_mode)
 
-    # Step A2：若开启人像/主体弹性护脸模式，叠加平滑局部保角共形场
-    if params.volume_mode == "portrait_mesh" and params.subject_boxes:
-        xr, yr = _apply_portrait_conformal_mesh(xr, yr, rw, rh, params.volume_fix, params.subject_boxes)
+    # Step A2：若开启人像局部护脸模式，先把源图人脸框精确投影到当前 (xr, yr) 规范平面后再施加方向正确的逆缩放
+    if params.volume_mode == "portrait_mesh" and params.subject_boxes and params.volume_fix > 1e-3:
+        proj_boxes: List[Tuple[float, float, float, float]] = []
+        for (bx0, by0, bx1, by1) in params.subject_boxes:
+            sample_px = np.array(
+                [
+                    [0.5 * (bx0 + bx1) * w, 0.5 * (by0 + by1) * h],
+                    [bx0 * w, by0 * h],
+                    [bx1 * w, by1 * h],
+                ],
+                dtype=np.float64,
+            )
+            p_c = _project_source_pixel_to_canonical(sample_px, w, h, K, dist, R, params)
+            cx_c, cy_c = float(p_c[0, 0]), float(p_c[0, 1])
+            rx_c = max(0.04, 0.5 * abs(float(p_c[2, 0] - p_c[1, 0])))
+            ry_c = max(0.04, 0.5 * abs(float(p_c[2, 1] - p_c[1, 1])))
+            proj_boxes.append((cx_c, cy_c, rx_c, ry_c))
+        xr, yr = _apply_portrait_conformal_mesh(xr, yr, params.volume_fix, proj_boxes)
 
     # Step B：逆 3D 移轴旋转 R^T -> 理想无畸变归一化坐标 (xu, yu)
     vx = R_inv[0, 0] * xr + R_inv[0, 1] * yr + R_inv[0, 2]

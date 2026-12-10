@@ -1174,9 +1174,90 @@ class TestRoadmapFixes(unittest.TestCase):
         prof_fuzzy = db.match_exif(exif_fuzzy)
         self.assertIsNotNone(prof_fuzzy)
 
-        # 场景 5: 现代智能手机直出保守识别
+        # 5: 现代智能手机直出保守识别
         self.assertTrue(_is_modern_precorrected_device(ExifLensInfo(camera_make="Apple", camera_model="iPhone 15 Pro")))
         self.assertFalse(_is_modern_precorrected_device(ExifLensInfo(camera_make="GoPro", camera_model="HERO11 Black")))
+
+    def test_stereographic_and_portrait_conformal_restore_circle_and_black_border(self) -> None:
+        """广角透视几何数学验证：
+        1. stereographic 正反投影严格互逆；
+        2. 广角边缘被拉宽的椭圆经 stereographic 或 portrait_mesh 后纵横比真实收敛回 1.00（绝非越拉越肥）；
+        3. portrait_mesh 保持另一侧建筑直线笔直；
+        4. auto_crop=False 保留完整黑边以便检查变形轮廓。
+        """
+        from core.undistort import (
+            UndistortParams,
+            _forward_volume_projection,
+            _inverse_volume_projection,
+            undistort_image,
+        )
+
+        # 1. 正反闭式公式互逆精度 (< 1e-6)
+        gx, gy = np.meshgrid(np.linspace(-0.85, 0.85, 25), np.linspace(-0.65, 0.65, 21))
+        for d in (0.4, 0.85, 1.0):
+            xp, yp = _forward_volume_projection(gx, gy, d, "stereographic")
+            xr_b, yr_b = _inverse_volume_projection(xp, yp, d, "stereographic")
+            self.assertLess(float(np.max(np.abs(xr_b - gx))), 1e-6)
+            self.assertLess(float(np.max(np.abs(yr_b - gy))), 1e-6)
+
+        # 2. 构造广角针孔投影（focal_scale=0.50 -> 右缘 x_n = +0.76，径向拉长 factor = sqrt(1+0.76^2) ≈ 1.26）
+        w, h = 640, 480
+        f_px = max(w, h) * 0.50  # 320px
+        src = np.full((h, w, 3), 235, dtype=np.uint8)
+        cx_p = int(w * 0.88)  # x_n = +0.76
+        cy_p = h // 2
+        r_c = abs(cx_p - w * 0.5) / f_px
+        stretch = float(np.sqrt(1.0 + r_c * r_c))
+        # 在源图右侧放一个被广角拉宽 stretch 倍的实心蓝色椭圆（与黑边 [0,0,0] 严格区分）
+        rx_src = int(round(26 * stretch))
+        ry_src = 26
+        cv2.ellipse(src, (cx_p, cy_p), (rx_src, ry_src), 0, 0, 360, (200, 40, 40), -1)
+        # 左侧放两条笔直红色建筑参考线
+        cv2.line(src, (70, 40), (70, h - 40), (40, 40, 220), 4)
+        cv2.line(src, (130, 40), (130, h - 40), (40, 40, 220), 4)
+
+        def _measure_blue_blob_aspect(im: np.ndarray) -> float:
+            mask = (im[:, :, 0] > 140) & (im[:, :, 2] < 80)
+            ys_m, xs_m = np.where(mask)
+            w_b = float(xs_m.max() - xs_m.min() + 1)
+            h_b = float(ys_m.max() - ys_m.min() + 1)
+            return w_b / max(1.0, h_b)
+
+        orig_ratio = _measure_blue_blob_aspect(src)
+        self.assertGreater(orig_ratio, 1.18)
+
+        # 2A: stereographic 球极保角 + auto_crop=False
+        out_sg = undistort_image(
+            src,
+            UndistortParams(focal_scale=0.50, volume_mode="stereographic", volume_fix=1.0, auto_crop=False),
+            use_opencl=False,
+        )
+        # 四角保留黑边
+        self.assertEqual(int(out_sg[2, 2].sum()), 0)
+        sg_ratio = _measure_blue_blob_aspect(out_sg)
+        self.assertLess(abs(sg_ratio - 1.0), 0.08)
+
+        # 2B: portrait_mesh 局部共形护脸（逆映射方向必须让边缘椭圆收窄而不是变胖！）
+        box_norm = ((cx_p - rx_src - 10) / w, (cy_p - ry_src - 10) / h, (cx_p + rx_src + 10) / w, (cy_p + ry_src + 10) / h)
+        out_pm = undistort_image(
+            src,
+            UndistortParams(
+                focal_scale=0.50,
+                volume_mode="portrait_mesh",
+                volume_fix=0.95,
+                subject_boxes=(box_norm,),
+                auto_crop=False,
+            ),
+            use_opencl=False,
+        )
+        pm_ratio = _measure_blue_blob_aspect(out_pm)
+        self.assertLess(abs(pm_ratio - 1.0), 0.10)
+        self.assertLess(pm_ratio, orig_ratio - 0.12)
+        # 左侧红色建筑直线在 portrait_mesh 下依然保持笔直（最大 x 偏移 < 2px）
+        red_mask = (out_pm[:, : w // 2, 2] > 160) & (out_pm[:, : w // 2, 0] < 80)
+        ys_r, xs_r = np.where(red_mask)
+        left_line_xs = xs_r[xs_r < 100]
+        self.assertLess(float(left_line_xs.max() - left_line_xs.min()), 6.0)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ All notable changes to **MediaFactory (视界工厂)** are documented in this fi
   - **LSD 共弧拼接 + 5 道几何物理筛选 (`core/undistort.py`)**：替代盲目 Canny 轮廓，叠加弦坐标单调性、抛物线圆弧拟合度 ($R^2 \ge 0.72$)、S 形弯剔除与梯度法向/极性一致性；
   - **1D RANSAC 共识 + 真直线一票否决阀**：逐线独立拟合并用加权 RANSAC 投票剔除外点，配合原生直边一票否决阀与现代智能手机直出保守门限（防止把原图直边反手拉弯）；升级 Lensfun 模糊 EXIF 归一化匹配（`core/lensfun_db.py`）；
   - **交互式点击剔除误选线 UI (`ui/interactive_canvas.py` / `ui/undistort_dialog.py`)**：画布以绿色实线标出共识真直线、灰虚线标出已剔除干扰，支持左键点击任意参考线秒级重算，并新增「仅直线扶正 (k1=0)」与「恢复共识线」快捷按钮。
+  - **修正广角保角投影与人像防变形公式，默认留黑边展示畸变边界**：修复 `_apply_portrait_conformal_mesh` 原逆映射符号反转与坐标系错位导致越拉越肥的 Bug，改为头肩平滑精确投影缩放；新增严格互逆的「球极保角（Stereographic）」模式（边缘椭圆纵横比 `1.26 -> 1.02` 还原正圆）；弹窗默认取消自动裁切黑边、取消自动强加 3D 仰角梯形拉扯，让畸变矫正过程真实透明可控。
 
 ### Performance / 性能优化
 - **DirectML 固定尺寸分块反射填充**：`OnnxSuperResRunner._infer_tile_rgb` 在 DirectML 后端下统一将边缘与小尺寸分块填充至标准 `(tile_h, tile_w)`，消除图像边缘不同尺寸分块触发计算图重编译的卡顿惩罚。

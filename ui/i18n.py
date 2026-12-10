@@ -432,6 +432,12 @@ ZH_TO_EN: Dict[str, str] = {
     "清零径向弯线畸变 (k1/k2/k3)，仅保留不弯直线的 3D 移轴扶正": "Zero out radial distortion (k1/k2/k3) and keep strictly straight-line 3D perspective rectification",
     "恢复共识线": "Restore Consensus Lines",
     "恢复自动 RANSAC 共识参考线勾选状态并重算": "Restore auto RANSAC consensus reference lines and recompute",
+    "AI 诊断后自动叠加 3D 仰俯梯形扶正（纯建筑仰拍专用，带人像建议关闭）": "Auto-apply 3D Keystone Tilt after AI diagnosis (architecture only, disable for portraits)",
+    "自动裁切边缘黑边（默认保留黑边以便观察真实变形程度）": "Auto-crop black borders (keep uncropped by default to inspect edge warp)",
+    "绝对保直线（纯光学去畸变，不改边缘比例）": "Rectilinear (Pure Optical Undistortion Only)",
+    "球极保角（广角合影/边缘人防拉肥拉歪，推荐）": "Stereographic Conformal (Anti-Stretch Wide Portraits, Rec)",
+    "局部共形护脸（背景直线不弯，仅修复边缘人头肩拉伸）": "Local Portrait Mesh (Keep Straight Lines + Un-stretch Edge Faces)",
+    "Panini 广角体积压缩（保竖线笔直，微弯横线）": "Panini Volume Compression (Straight Verticals)",
 }
 
 

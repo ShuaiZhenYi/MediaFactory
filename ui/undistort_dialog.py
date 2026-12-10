@@ -318,8 +318,8 @@ class UndistortDialog(QDialog):
         self.diag_reason_lbl.setMinimumHeight(38)
         dc_lay.addWidget(self.diag_reason_lbl)
 
-        self.chk_auto_full = QCheckBox("AI 诊断后自动联动扶正与广角防拉肥（推荐，一步到位）")
-        self.chk_auto_full.setChecked(True)
+        self.chk_auto_full = QCheckBox("AI 诊断后自动叠加 3D 仰俯梯形扶正（纯建筑仰拍专用，带人像建议关闭）")
+        self.chk_auto_full.setChecked(False)
         dc_lay.addWidget(self.chk_auto_full)
         right_col.addWidget(diag_card)
 
@@ -372,8 +372,8 @@ class UndistortDialog(QDialog):
         self.k3_slider, self.k3_spin = self._make_slider_spin(-150, 150, -0.15, 0.15, 0.005, 3, 1000.0)
         form.addRow("四角胡须 k3:", self._pack_row(self.k3_slider, self.k3_spin))
 
-        self.chk_autocrop = QCheckBox("自动裁切边缘黑角（取消勾选可看完整弯曲边界）")
-        self.chk_autocrop.setChecked(True)
+        self.chk_autocrop = QCheckBox("自动裁切边缘黑边（默认保留黑边以便观察真实变形程度）")
+        self.chk_autocrop.setChecked(False)
         self.chk_autocrop.toggled.connect(lambda _: self._debounce.start())
         form.addRow("", self.chk_autocrop)
 
@@ -405,9 +405,10 @@ class UndistortDialog(QDialog):
         uf.addRow("地平线 Roll:", self._pack_row(self.roll_slider, self.roll_spin))
 
         self.vol_mode_combo = QComboBox()
-        self.vol_mode_combo.addItem("绝对保直线模式（推荐，横竖斜线保持笔直）", "rectilinear")
-        self.vol_mode_combo.addItem("纯局部护脸（背景直线不弯，靠边人脸自然回正）", "portrait_mesh")
-        self.vol_mode_combo.addItem("全局广角体积压缩 Panini（压边缘拉宽，微弯横线）", "dxo_adaptive")
+        self.vol_mode_combo.addItem("绝对保直线（纯光学去畸变，不改边缘比例）", "rectilinear")
+        self.vol_mode_combo.addItem("球极保角（广角合影/边缘人防拉肥拉歪，推荐）", "stereographic")
+        self.vol_mode_combo.addItem("局部共形护脸（背景直线不弯，仅修复边缘人头肩拉伸）", "portrait_mesh")
+        self.vol_mode_combo.addItem("Panini 广角体积压缩（保竖线笔直，微弯横线）", "dxo_adaptive")
         self.vol_mode_combo.currentIndexChanged.connect(self._on_vol_mode_changed)
         uf.addRow("边缘防拉肥模式:", self.vol_mode_combo)
 
@@ -566,8 +567,9 @@ class UndistortDialog(QDialog):
             self._set_pair(self.vol_slider, self.vol_spin, 0.0, 100.0)
             self._updating_controls = False
         elif mode != "rectilinear" and self.vol_spin.value() < 0.01:
+            default_strength = 0.65 if mode == "stereographic" else (0.55 if mode == "portrait_mesh" else 0.45)
             self._updating_controls = True
-            self._set_pair(self.vol_slider, self.vol_spin, 0.40, 100.0)
+            self._set_pair(self.vol_slider, self.vol_spin, default_strength, 100.0)
             self._updating_controls = False
         self._debounce.start()
 
@@ -579,7 +581,7 @@ class UndistortDialog(QDialog):
         if sp is self.eq35_spin:
             self._focal_scale = max(0.28, min(3.5, float(sp.value()) / 36.0))
         if sp is self.vol_spin and sp.value() > 0.01 and str(self.vol_mode_combo.currentData()) == "rectilinear":
-            target = "portrait_mesh" if self._cached_face_boxes else "dxo_adaptive"
+            target = "stereographic"
             idx = self.vol_mode_combo.findData(target)
             if idx >= 0:
                 self._updating_controls = True
@@ -1030,8 +1032,8 @@ class UndistortDialog(QDialog):
             self.lf_active_lbl.setText("当前模式：AI 融合全阶多项式 (k1/k2/k3)")
             self._set_k_values(diag.recommended_k1, diag.recommended_k2, diag.recommended_k3)
 
+        self._updating_controls = True
         if self.chk_auto_full.isChecked():
-            self._updating_controls = True
             self._set_pair(self.pitch_slider, self.pitch_spin, diag.recommended_pitch_deg, 10.0)
             self._set_pair(self.yaw_slider, self.yaw_spin, 0.0, 10.0)
             self._set_pair(self.roll_slider, self.roll_spin, diag.recommended_roll_deg, 10.0)
@@ -1039,7 +1041,15 @@ class UndistortDialog(QDialog):
             m_idx = self.vol_mode_combo.findData(diag.recommended_volume_mode)
             if m_idx >= 0:
                 self.vol_mode_combo.setCurrentIndex(m_idx)
-            self._updating_controls = False
+        else:
+            self._set_pair(self.pitch_slider, self.pitch_spin, 0.0, 10.0)
+            self._set_pair(self.yaw_slider, self.yaw_spin, 0.0, 10.0)
+            self._set_pair(self.roll_slider, self.roll_spin, 0.0, 10.0)
+            self._set_pair(self.vol_slider, self.vol_spin, 0.0, 100.0)
+            m_idx = self.vol_mode_combo.findData("rectilinear")
+            if m_idx >= 0:
+                self.vol_mode_combo.setCurrentIndex(m_idx)
+        self._updating_controls = False
 
         self._refresh_preview()
 
