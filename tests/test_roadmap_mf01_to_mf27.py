@@ -1096,6 +1096,88 @@ class TestRoadmapFixes(unittest.TestCase):
         w.wait(2000)
         app.processEvents()
 
+    def test_undistort_ransac_no_harm_and_curve_toggle(self) -> None:
+        """镜头去畸变深度重构验证：假弯线干扰不误拉弯、桶形+外点 RANSAC 精准恢复、点击切换参考线重算及 Lensfun 模糊匹配。"""
+        from core.media_info import ExifLensInfo
+        from core.undistort import (
+            UndistortParams,
+            _is_modern_precorrected_device,
+            auto_estimate_distortion,
+            solve_distortion_from_selected_curves,
+            undistort_image,
+        )
+
+        # 辅助构造高精度建筑直线网格图
+        def _make_grid(w: int = 720, h: int = 540, add_fake_branches: bool = False) -> np.ndarray:
+            canvas = np.full((h, w, 3), 240, dtype=np.uint8)
+            for x in range(60, w - 50, 90):
+                cv2.line(canvas, (x, 25), (x, h - 25), (30, 30, 30), 3, cv2.LINE_AA)
+            for y in range(50, h - 40, 85):
+                cv2.line(canvas, (30, y), (w - 30, y), (30, 30, 30), 3, cv2.LINE_AA)
+            if add_fake_branches:
+                # 叠加多条高对比度随机 S 形波浪/树枝弯线，模拟真实复杂干扰前景
+                for offset in (-120, -20, 80, 180):
+                    pts = []
+                    for t in range(40):
+                        px = int(80 + t * 14)
+                        py = int(h // 2 + offset * 0.45 + 22 * np.sin(t * 0.35 + offset))
+                        pts.append([px, py])
+                    cv2.polylines(canvas, [np.array(pts, dtype=np.int32)], False, (20, 20, 180), 3, cv2.LINE_AA)
+                # 底部椭圆弧（非径向圆弧）
+                cv2.ellipse(canvas, (w // 2, h - 80), (180, 55), 0, 190, 350, (20, 120, 20), 3, cv2.LINE_AA)
+            return canvas
+
+        # 场景 1: 零畸变真网格 + 满屏假 S 形弯线/椭圆干扰 -> 真直线保护阀必须锁定 k1=0.0！
+        clean_noisy = _make_grid(add_fake_branches=True)
+        d_clean = auto_estimate_distortion(clean_noisy, use_ai=False)
+        self.assertEqual(d_clean.recommended_k1, 0.0)
+        self.assertEqual(d_clean.recommended_k2, 0.0)
+
+        # 场景 2: 合成真实桶形畸变 (k1=-0.28) + 外点弧线，RANSAC 必须精确恢复且标出外点
+        clean_base = _make_grid(add_fake_branches=False)
+        barrel_img = undistort_image(
+            clean_base,
+            UndistortParams(k1=0.28, k2=0.04, focal_scale=1.0, auto_crop=False),
+            use_opencl=False,
+        )
+        # 在桶形图中间叠一条反弯外点干扰弧
+        anti_pts = np.array([[int(180 + t * 10), int(270 + 18 * np.sin(t * 0.4))] for t in range(32)], dtype=np.int32)
+        cv2.polylines(barrel_img, [anti_pts], False, (40, 40, 200), 3, cv2.LINE_AA)
+        d_barrel = auto_estimate_distortion(barrel_img, use_ai=False)
+        self.assertLess(d_barrel.recommended_k1, -0.18)
+        self.assertGreater(d_barrel.recommended_k1, -0.38)
+        self.assertGreaterEqual(d_barrel.quadrant_coverage, 2)
+        self.assertEqual(len(d_barrel.detected_curves), len(d_barrel.curve_inlier_mask))
+        self.assertTrue(any(d_barrel.curve_inlier_mask))
+
+        # 场景 3: 交互剔除所有已选参考线 vs 只启用真共识线 (solve_distortion_from_selected_curves)
+        k1_sel, _, _, imp_sel, cnt_sel = solve_distortion_from_selected_curves(
+            barrel_img.shape[:2],
+            d_barrel.detected_curves,
+            d_barrel.curve_inlier_mask,
+        )
+        self.assertLess(k1_sel, -0.18)
+        self.assertGreater(imp_sel, 0.20)
+        self.assertGreaterEqual(cnt_sel, 3)
+
+        k1_zero, _, _, _, cnt_zero = solve_distortion_from_selected_curves(
+            barrel_img.shape[:2],
+            d_barrel.detected_curves,
+            [False] * len(d_barrel.detected_curves),
+        )
+        self.assertEqual(k1_zero, 0.0)
+        self.assertEqual(cnt_zero, 0)
+
+        # 场景 4: Lensfun 模糊 EXIF 分词匹配 (EF16-35mm / f2.8 / Nikkor)
+        db = LensfunDatabase()
+        exif_fuzzy = ExifLensInfo(camera_make="Canon", camera_model="EOS R5", lens_model="EF16-35mm f/2.8L II USM", focal_length_mm=16.0)
+        prof_fuzzy = db.match_exif(exif_fuzzy)
+        self.assertIsNotNone(prof_fuzzy)
+
+        # 场景 5: 现代智能手机直出保守识别
+        self.assertTrue(_is_modern_precorrected_device(ExifLensInfo(camera_make="Apple", camera_model="iPhone 15 Pro")))
+        self.assertFalse(_is_modern_precorrected_device(ExifLensInfo(camera_make="GoPro", camera_model="HERO11 Black")))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -46,6 +46,11 @@ All notable changes to **MediaFactory (视界工厂)** are documented in this fi
   - **音视频/图像元数据保真 (`MF-09`/`MF-10`/`MF-11`/`REG-06`)**：`probe_media` 优先 `ffprobe` JSON 实现音轨三态（有/无/未知）、字幕与长音轨检测及三段式 VFR 抽样；双输入视频管线裁剪超长音轨并透传 MKV 字幕；16-bit 图像补齐 EXIF 转正，保留 2D 灰度与 ICC/EXIF 透传；去除视频超分固定 30s 编码误杀超时。
   - **追踪准确与配额 (`MF-18`/`MF-19`/`REG-05`)**：`TrackCropDialog` / `tracker_crop` 按源帧时间戳映射到 CFR 帧序号修复 VFR 锚点错帧；锚点缺失明确抛 `ValueError`；溢出缓存设磁盘配额并补充反向进度回调。
   - **UI 生命周期、内存预算与契约锁定 (`MF-03`/`MF-13`/`MF-15`/`MF-16`/`MF-20`～`MF-27`/`REG-02`/`REG-07`/`REG-08`/`REG-09`)**：新增 `ui/thread_guard.py` 非阻塞托管运行中 `QThread`；三种画布拖放改为异步目录扫描；批量透视统一归一化坐标并增加构图确认与并发探测；`Perspective` LUT 改用 `float32`、超分队列计入输入+输出真实字节预算并下调条带阈值至 12 MP；ONNX 缓存按真实文件身份与 `mtime_ns` 建键并提供入队前契约校验；`resolve_default_output_dir` 改用唯一临时写探针；`setup_engines.py` 锁定 GeoCalib 不可变 HuggingFace commit SHA；清理 `EnhanceParams` 未消费死字段并补齐 `PipelineDialog` 导入；CI 升级为 Ubuntu + Windows 双平台矩阵并设置超时保护。
+- **镜头去畸变引擎四位一体深度重构（彻底解决“乱选假直线把正常图拉歪”）**：
+  - **GeoCalib 语义双场 + 像素级重力方向场 (`core/geocalib_ai.py`)**：同时输出 `up_conf_map`（竖直架构）与 `lat_conf_map`（水平结构）和 `up_field_map`，严格屏蔽树木/电线等非建筑区，并集成人像躯干屏蔽；
+  - **LSD 共弧拼接 + 5 道几何物理筛选 (`core/undistort.py`)**：替代盲目 Canny 轮廓，叠加弦坐标单调性、抛物线圆弧拟合度 ($R^2 \ge 0.72$)、S 形弯剔除与梯度法向/极性一致性；
+  - **1D RANSAC 共识 + 真直线一票否决阀**：逐线独立拟合并用加权 RANSAC 投票剔除外点，配合原生直边一票否决阀与现代智能手机直出保守门限（防止把原图直边反手拉弯）；升级 Lensfun 模糊 EXIF 归一化匹配（`core/lensfun_db.py`）；
+  - **交互式点击剔除误选线 UI (`ui/interactive_canvas.py` / `ui/undistort_dialog.py`)**：画布以绿色实线标出共识真直线、灰虚线标出已剔除干扰，支持左键点击任意参考线秒级重算，并新增「仅直线扶正 (k1=0)」与「恢复共识线」快捷按钮。
 
 ### Performance / 性能优化
 - **DirectML 固定尺寸分块反射填充**：`OnnxSuperResRunner._infer_tile_rgb` 在 DirectML 后端下统一将边缘与小尺寸分块填充至标准 `(tile_h, tile_w)`，消除图像边缘不同尺寸分块触发计算图重编译的卡顿惩罚。

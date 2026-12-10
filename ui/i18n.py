@@ -428,6 +428,10 @@ ZH_TO_EN: Dict[str, str] = {
     "保存配置": "Save Settings",
     "自定义 ONNX 模型不兼容": "Incompatible Custom ONNX Model",
     "批量透视构图确认": "Confirm Batch Perspective Framing",
+    "仅直线扶正 (k1=0)": "Straighten Only (k1=0)",
+    "清零径向弯线畸变 (k1/k2/k3)，仅保留不弯直线的 3D 移轴扶正": "Zero out radial distortion (k1/k2/k3) and keep strictly straight-line 3D perspective rectification",
+    "恢复共识线": "Restore Consensus Lines",
+    "恢复自动 RANSAC 共识参考线勾选状态并重算": "Restore auto RANSAC consensus reference lines and recompute",
 }
 
 

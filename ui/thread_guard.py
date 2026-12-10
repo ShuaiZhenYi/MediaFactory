@@ -2,19 +2,50 @@
 
 from __future__ import annotations
 
+import atexit
 import threading
 from typing import Callable, Optional, Set
 
-from PySide6.QtCore import QThread
+from PySide6.QtCore import QCoreApplication, QThread
 
 _GUARD_LOCK = threading.Lock()
 _DETACHED_THREADS: Set[QThread] = set()
+_EXIT_HOOK_REGISTERED = False
 
 
 def get_detached_thread_count() -> int:
     """返回当前由全局托管池看护、尚未结束的后台 QThread 数量（供测试与监控用）。"""
     with _GUARD_LOCK:
         return len(_DETACHED_THREADS)
+
+
+def wait_all_detached_threads(timeout_ms: int = 4000) -> None:
+    """在应用彻底退出前温和等待并清空全局托管线程，避免解释器销毁 QApplication 时触发 QThread 析构异常。"""
+    with _GUARD_LOCK:
+        threads = list(_DETACHED_THREADS)
+    for w in threads:
+        try:
+            if w.isRunning():
+                w.requestInterruption()
+                w.wait(timeout_ms)
+        except Exception:
+            pass
+    with _GUARD_LOCK:
+        _DETACHED_THREADS.clear()
+
+
+def _ensure_exit_hooks() -> None:
+    global _EXIT_HOOK_REGISTERED
+    if _EXIT_HOOK_REGISTERED:
+        return
+    _EXIT_HOOK_REGISTERED = True
+    try:
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(wait_all_detached_threads)
+    except Exception:
+        pass
+    atexit.register(wait_all_detached_threads)
 
 
 def retire_qthread(
@@ -32,6 +63,8 @@ def retire_qthread(
     """
     if worker is None:
         return True
+
+    _ensure_exit_hooks()
 
     if cancel_fn is not None:
         try:
@@ -67,7 +100,6 @@ def retire_qthread(
             pass
         return True
 
-    # 短等极小窗口，若恰好可立即回收则直接清理
     if wait_ms > 0:
         try:
             if worker.wait(min(100, int(wait_ms))):
@@ -80,7 +112,6 @@ def retire_qthread(
         except Exception:
             pass
 
-    # 线程仍在运行：脱离父对象并托管至全局池，直到 finished 后才移除引用并安全销毁
     try:
         worker.setParent(None)
     except Exception:
@@ -102,7 +133,6 @@ def retire_qthread(
     except Exception:
         pass
 
-    # 双重检查避免 connect 与 finished 瞬时竞态导致滞留集合
     if not worker.isRunning():
         _on_detached_finished(worker)
         return True

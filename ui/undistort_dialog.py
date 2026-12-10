@@ -47,6 +47,7 @@ from core.undistort import (
     auto_estimate_distortion,
     auto_estimate_upright,
     detect_edge_face_boxes,
+    solve_distortion_from_selected_curves,
     solve_distortion_from_user_lines,
     undistort_image,
 )
@@ -144,6 +145,9 @@ class UndistortDialog(QDialog):
         self._crop_focal_scale: float = 1.0
         self._active_lensfun: Optional[LensfunProfile] = None
         self._lf_search_results: List[LensfunLensEntry] = []
+        self._diag_curves_orig: List[np.ndarray] = []
+        self._diag_curve_inlier_orig: List[bool] = []
+        self._diag_curve_active: List[bool] = []
 
         self.result_tasks: List[Tuple[str, str, str, object, str]] = []
         self.run_immediately: bool = False
@@ -193,6 +197,7 @@ class UndistortDialog(QDialog):
         self.canvas.filesDropped.connect(self._load_files)
         self.canvas.opticalCenterChanged.connect(self._on_canvas_optical_center)
         self.canvas.userLinesChanged.connect(self._on_user_lines_changed)
+        self.canvas.curveToggled.connect(self._on_detected_curve_toggled)
         left_col.addWidget(self.canvas, 1)
 
         overlay_bar = QHBoxLayout()
@@ -219,6 +224,17 @@ class UndistortDialog(QDialog):
         self.btn_clear_line.setVisible(False)
         self.btn_clear_line.clicked.connect(self.canvas.clear_user_lines)
 
+        self.btn_zero_k = QPushButton("仅直线扶正 (k1=0)")
+        self.btn_zero_k.setObjectName("SecondaryBtn")
+        self.btn_zero_k.setToolTip("清零径向弯线畸变 (k1/k2/k3)，仅保留不弯直线的 3D 移轴扶正")
+        self.btn_zero_k.clicked.connect(self._force_zero_bend)
+
+        self.btn_reset_curves = QPushButton("恢复共识线")
+        self.btn_reset_curves.setObjectName("SecondaryBtn")
+        self.btn_reset_curves.setVisible(False)
+        self.btn_reset_curves.setToolTip("恢复自动 RANSAC 共识参考线勾选状态并重算")
+        self.btn_reset_curves.clicked.connect(self._reset_consensus_curves)
+
         btn_reset_zoom = QPushButton("复位缩放")
         btn_reset_zoom.setObjectName("SecondaryBtn")
         btn_reset_zoom.clicked.connect(self.canvas.reset_view)
@@ -228,6 +244,8 @@ class UndistortDialog(QDialog):
         overlay_bar.addWidget(self.btn_line_cal)
         overlay_bar.addWidget(self.btn_undo_line)
         overlay_bar.addWidget(self.btn_clear_line)
+        overlay_bar.addWidget(self.btn_zero_k)
+        overlay_bar.addWidget(self.btn_reset_curves)
         overlay_bar.addStretch(1)
         overlay_bar.addWidget(btn_reset_zoom)
         left_col.addLayout(overlay_bar)
@@ -718,6 +736,52 @@ class UndistortDialog(QDialog):
         except Exception:
             pass
 
+    def _force_zero_bend(self) -> None:
+        self._active_lensfun = None
+        self.lf_active_lbl.setText("当前模式：📐 纯直线 3D 移轴扶正（已锁定 k1=0 防拉弯）")
+        self._set_k_values(0.0, 0.0, 0.0)
+        self.diag_type_lbl.setText("📐 已锁定 k1=0（所有直线严格保持笔直）")
+        self.diag_reason_lbl.setText("已清零径向弯线系数 (k1/k2/k3)，仅保留不弯直线的 3D 移轴透视扶正。")
+        self._refresh_preview()
+
+    def _reset_consensus_curves(self) -> None:
+        if not self._diag_curves_orig or self._frame_bgr is None or self._preview_src is None:
+            return
+        self._diag_curve_active = list(self._diag_curve_inlier_orig)
+        sx = self._preview_src.shape[1] / float(self._frame_bgr.shape[1])
+        sy = self._preview_src.shape[0] / float(self._frame_bgr.shape[0])
+        scaled_curves = [c * np.array([sx, sy], dtype=np.float32) for c in self._diag_curves_orig]
+        self.canvas.set_detected_curves(scaled_curves, list(self._diag_curve_active))
+        self._recompute_from_active_curves()
+
+    def _on_detected_curve_toggled(self, idx: int) -> None:
+        if 0 <= idx < len(self._diag_curve_active):
+            self._diag_curve_active[idx] = not self._diag_curve_active[idx]
+            self._recompute_from_active_curves()
+
+    def _recompute_from_active_curves(self) -> None:
+        if self._frame_bgr is None or not self._diag_curves_orig:
+            return
+        cropped = self.chk_cropped_mode.isChecked()
+        eff_f = self._crop_focal_scale if cropped else self._focal_scale
+        k1, k2, k3, imp, cnt = solve_distortion_from_selected_curves(
+            self._frame_bgr.shape[:2],
+            self._diag_curves_orig,
+            self._diag_curve_active,
+            cx_norm=self._cx_norm if cropped else 0.5,
+            cy_norm=self._cy_norm if cropped else 0.5,
+            focal_scale=eff_f,
+        )
+        self._active_lensfun = None
+        self.lf_active_lbl.setText("当前模式：🖱️ 交互筛选参考线求解 (k1/k2/k3)")
+        self._set_k_values(k1, k2, k3)
+        self.diag_type_lbl.setText(f"🖱️ 已基于 {cnt} 条选中参考线重算畸变")
+        self.diag_reason_lbl.setText(
+            f"当前启用 {cnt}/{len(self._diag_curves_orig)} 条参考线（左键点击画布绿色/灰色线可即时切换）："
+            f"k1={k1:+.3f}, k2={k2:+.3f}，直线度提升 {imp * 100:.1f}%。"
+        )
+        self._refresh_preview()
+
     # ---------- 画线亚像素标定 ----------
 
     def _on_line_cal_toggled(self, checked: bool) -> None:
@@ -931,11 +995,19 @@ class UndistortDialog(QDialog):
         self.diag_exif_lbl.setText(f"相机/镜头：{diag.exif_summary}")
         self.diag_reason_lbl.setText(diag.reason)
 
+        self._diag_curves_orig = [np.asarray(c, dtype=np.float32) for c in diag.detected_curves]
+        if len(diag.curve_inlier_mask) == len(self._diag_curves_orig):
+            self._diag_curve_inlier_orig = [bool(x) for x in diag.curve_inlier_mask]
+        else:
+            self._diag_curve_inlier_orig = [True] * len(self._diag_curves_orig)
+        self._diag_curve_active = list(self._diag_curve_inlier_orig)
+        self.btn_reset_curves.setVisible(bool(self._diag_curves_orig))
+
         if self._frame_bgr is not None and self._preview_src is not None:
             sx = self._preview_src.shape[1] / float(self._frame_bgr.shape[1])
             sy = self._preview_src.shape[0] / float(self._frame_bgr.shape[0])
-            scaled_curves = [c * np.array([sx, sy], dtype=np.float32) for c in diag.detected_curves]
-            self.canvas.set_detected_curves(scaled_curves)
+            scaled_curves = [c * np.array([sx, sy], dtype=np.float32) for c in self._diag_curves_orig]
+            self.canvas.set_detected_curves(scaled_curves, list(self._diag_curve_active))
 
         if self.chk_cropped_mode.isChecked():
             self._cx_norm = diag.recommended_cx

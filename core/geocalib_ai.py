@@ -46,7 +46,9 @@ class GeoCalibResult:
     camera_roll_deg: float = 0.0
     k1_est: float = 0.0              # AI 场初步拟合的径向畸变 k1
     confidence: float = 0.0          # 综合置信度 [0, 1]
-    up_conf_map: Optional[np.ndarray] = None  # 归一化到 [0,1] 的高置信结构权重图（供 Plumb-Line 精准过滤干扰）
+    up_conf_map: Optional[np.ndarray] = None  # 归一化到 [0,1] 的竖直建筑结构置信图
+    lat_conf_map: Optional[np.ndarray] = None  # 归一化到 [0,1] 的水平/地平线建筑结构置信图
+    up_field_map: Optional[np.ndarray] = None  # (2, H, W) 单位化像素级世界重力竖直方向场
     summary: str = ""
 
 
@@ -385,9 +387,13 @@ def estimate_camera_geocalib(
     # 35mm 等效焦距（全画幅对角线 43.27mm，按长边 36mm 换算最直观）
     equiv_35mm = round(36.0 * f_norm, 1)
 
-    # 将 up_conf 归一化为 [0, 1] 结构掩码，供后续亚像素直线精修屏蔽杂物
-    p95 = float(np.percentile(up_conf, 95))
-    norm_up_conf = np.clip(up_conf / max(p95, 1e-4), 0.0, 1.0).astype(np.float32)
+    # 将 up_conf 与 lat_conf 分别归一化为 [0, 1] 结构掩码，并归一化重力方向场，供语义直线检测精准屏蔽杂物
+    p95_u = float(np.percentile(up_conf, 95))
+    norm_up_conf = np.clip(up_conf / max(p95_u, 1e-4), 0.0, 1.0).astype(np.float32)
+    p95_l = float(np.percentile(lat_conf, 95))
+    norm_lat_conf = np.clip(lat_conf / max(p95_l, 1e-4), 0.0, 1.0).astype(np.float32)
+    up_mag = np.sqrt(up_field[0] ** 2 + up_field[1] ** 2) + 1e-6
+    norm_up_field = (up_field / up_mag[None, :, :]).astype(np.float32)
 
     lens_desc = (
         "超广角" if equiv_35mm <= 20.0
@@ -411,6 +417,8 @@ def estimate_camera_geocalib(
         k1_est=round(k1_est, 4),
         confidence=round(fit_score, 3),
         up_conf_map=norm_up_conf,
+        lat_conf_map=norm_lat_conf,
+        up_field_map=norm_up_field,
         summary=summary,
     )
 
@@ -471,6 +479,8 @@ def estimate_video_geocalib(
         k1_est=round(k1_med, 4),
         confidence=round(conf_med, 3),
         up_conf_map=best_r.up_conf_map,
+        lat_conf_map=best_r.lat_conf_map,
+        up_field_map=best_r.up_field_map,
         summary=(
             f"GeoCalib 视频 {len(results)} 帧联合标定：等效 {eq35:.0f}mm（{lens_desc}，水平视角 {hfov_med:.0f}°），"
             f"俯仰 {cp_med:+.1f}°、水平 {cr_med:+.1f}°"
