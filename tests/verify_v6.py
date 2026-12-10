@@ -44,7 +44,7 @@ def main() -> int:
         eng = process_video_enhance(
             src_vid,
             out_vid,
-            EnhanceParams(model_name="realesr-animevideov3", scale_factor=2.0, ai_blend=1.0, output_format="mp4"),
+            EnhanceParams(model_name="span-x2-fast", scale_factor=2.0, ai_blend=1.0, output_format="mp4"),
             hw,
             progress_cb=_on_prog,
         )
@@ -66,7 +66,7 @@ def main() -> int:
         app.setFont(QFont("Microsoft YaHei UI", 10))
         apply_theme(app, "dark", persist=False)
 
-        shot_dir = ROOT / "tests" / "_ui_shots_v6"
+        shot_dir = tmp_dir / "_ui_shots_v6"
         shot_dir.mkdir(parents=True, exist_ok=True)
 
         win = MainWindow()

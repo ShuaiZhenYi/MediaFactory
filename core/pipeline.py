@@ -22,8 +22,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .atomic_io import normalize_path_key
-from .enhance_ops import EnhanceParams, process_image_enhance, process_video_enhance
+from .atomic_io import normalize_path_key, release_output_path
+from .enhance_ops import (
+    DEFAULT_PHOTO_MODEL,
+    DEFAULT_VIDEO_MODEL,
+    EnhanceParams,
+    process_image_enhance,
+    process_video_enhance,
+)
 from .hardware import HardwareSettings
 from .image_ops import ImageProcessOptions, process_image_file
 from .media_info import classify_media
@@ -60,7 +66,7 @@ STEP_META: Dict[str, Dict[str, object]] = {
     },
     "enhance": {
         "title": "画质与超分增强",
-        "desc": "Real-ESRGAN GPU 超清细节重建",
+        "desc": "照片 DAT-2 / 视频 SPAN 新一代 ONNX AI 超清重建",
         "default_confirm": False,
         "supports": {"image", "video"},
     },
@@ -118,14 +124,15 @@ def make_default_step(kind: str, media_type: str = "video") -> PipelineStep:
         return PipelineStep(kind=kind, require_confirm=True, summary="等待基于上一步画面框选人物/物品", options=None)
 
     if kind == "enhance":
-        model = "realesrgan-x4plus" if media_type == "image" else "realesr-animevideov3"
+        model = DEFAULT_PHOTO_MODEL if media_type == "image" else DEFAULT_VIDEO_MODEL
         opt = EnhanceParams(
             model_name=model,
             scale_factor=2.0,
             ai_blend=1.0,
+            artifact_guard=0.65,
             output_format="png" if media_type == "image" else "mp4",
         )
-        return PipelineStep(kind=kind, require_confirm=False, summary=f"Real-ESRGAN GPU AI · 2.0x ({model})", options=opt)
+        return PipelineStep(kind=kind, require_confirm=False, summary=f"新一代 ONNX AI · 2.0x ({model})", options=opt)
 
     if kind == "video_trim":
         opt = VideoProcessOptions(mode="convert", output_format="mp4", video_codec="h264", quality_crf=21)
@@ -156,18 +163,20 @@ def build_preset_template(template_key: str, media_type: str) -> List[PipelineSt
         s2 = make_default_step("perspective", media_type)
         s3 = make_default_step("enhance", media_type)
         if isinstance(s3.options, EnhanceParams):
-            s3.options.model_name = "realesrgan-x4plus-anime" if media_type == "image" else "realesr-animevideov3"
+            s3.options.model_name = "clearreality-span"
             s3.options.scale_factor = 2.0
             s3.options.ai_blend = 1.0
-            s3.summary = f"Real-ESRGAN 板书/文档清晰化 · 2.0x ({s3.options.model_name})"
+            s3.options.artifact_guard = 0.50
+            s3.summary = "SPAN 板书/文档清晰化 · 2.0x (clearreality-span)"
         return [s1, s2, s3]
     if template_key == "restore_old_video":
         s1 = make_default_step("enhance", "video")
         if isinstance(s1.options, EnhanceParams):
-            s1.options.model_name = "realesr-animevideov3"
+            s1.options.model_name = DEFAULT_VIDEO_MODEL
             s1.options.scale_factor = 2.0
-            s1.options.ai_blend = 0.92
-            s1.summary = "Real-ESRGAN 视频画质修复 · 2.0x (realesr-animevideov3)"
+            s1.options.ai_blend = 0.95
+            s1.options.artifact_guard = 0.70
+            s1.summary = f"SPAN 视频画质修复 · 2.0x ({DEFAULT_VIDEO_MODEL})"
         s2 = make_default_step("video_trim", "video")
         if isinstance(s2.options, VideoProcessOptions):
             s2.options.video_codec = "hevc"
@@ -273,6 +282,7 @@ def execute_pipeline(
     tmp_dir = Path(tempfile.mkdtemp(prefix="mf_chain_"))
     current_input = input_path
     total = len(steps)
+    claimed_final_outputs: List[str] = []
 
     try:
         for idx, step in enumerate(steps):
@@ -320,6 +330,7 @@ def execute_pipeline(
                     suffix="_任务链成品",
                     reserved_paths=reserved_outputs,
                 )
+                claimed_final_outputs.append(step_out)
                 if reserved_outputs is not None:
                     reserved_outputs.add(normalize_path_key(step_out))
 
@@ -357,5 +368,7 @@ def execute_pipeline(
 
         return current_input
     finally:
-        # 彻底清理临时中间产物
+        # 释放任务链成品路径预留并彻底清理临时中间产物
+        for claimed in claimed_final_outputs:
+            release_output_path(claimed)
         shutil.rmtree(tmp_dir, ignore_errors=True)

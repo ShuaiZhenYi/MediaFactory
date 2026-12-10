@@ -61,9 +61,8 @@ def resolve_default_output_dir() -> Path:
     for cand in candidates:
         try:
             cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / ".mf_write_probe"
-            probe.write_bytes(b"")
-            probe.unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(dir=str(cand), prefix=".mf_write_probe_", delete=True):
+                pass
             return cand
         except OSError:
             continue
@@ -110,10 +109,10 @@ class AccordionSection(QWidget):
         btn = QPushButton()
         btn.setObjectName("ToolCardBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setMinimumHeight(46)
+        btn.setMinimumHeight(42)
 
         inner = QHBoxLayout(btn)
-        inner.setContentsMargins(8, 5, 8, 5)
+        inner.setContentsMargins(8, 4, 8, 4)
         inner.setSpacing(10)
 
         ico = QLabel()
@@ -306,11 +305,12 @@ class MainWindow(QMainWindow):
         sb_lay.setSpacing(4)
 
         sec_smart = AccordionSection("智能视觉", "smart")
+        sec_smart.setContentsMargins(0, 0, 0, 0)
         sec_smart.add_tool_button("chain", "智能任务链", "多步串联 · 运行前交互确认", lambda: self._open_pipeline())
         sec_smart.add_tool_button("perspective", "四点透视拉平", "黑板 / 白板 / 文档平面矫正", lambda: self._open_perspective())
         sec_smart.add_tool_button("lens", "镜头去畸变", "AI 标定 · 实测镜头库 · 移轴", lambda: self._open_undistort())
         sec_smart.add_tool_button("track", "跟随剪切", "目标锁定 · 云台防抖 · 出画重捕", lambda: self._open_track_crop())
-        sec_smart.add_tool_button("spark", "画质增强", "Real-ESRGAN GPU 超清重建", lambda: self._open_enhance())
+        sec_smart.add_tool_button("spark", "画质增强", "DAT-2 照片旗舰 / SPAN 视频超清", lambda: self._open_enhance())
         sec_smart.add_tool_button("merge", "去畸变与拍平融合", "两步合一 · 单次重映射输出", lambda: self._open_combined())
         self._sections.append(sec_smart)
         sb_lay.addWidget(sec_smart)

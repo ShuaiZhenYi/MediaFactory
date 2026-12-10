@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QListWidget, QWidget
 from core.media_info import classify_media
 from .i18n import tr_text
 from .styles import is_dark_theme
+from .thread_guard import retire_qthread
 
 
 def has_droppable_urls(urls: Iterable, allowed_types: Optional[Set[str]] = None) -> bool:
@@ -82,6 +83,45 @@ class AsyncMediaScanWorker(QThread):
             self.filesReady.emit(files)
 
 
+def dispatch_dropped_urls(
+    owner: QWidget,
+    urls: Iterable,
+    allowed_types: Optional[Set[str]],
+    on_files,
+) -> bool:
+    """统一拖放分发：少量纯文件直接回调，包含文件夹或大批量文件则异步扫描，绝不在 GUI 线程同步 rglob。"""
+    local_paths = [u.toLocalFile() for u in urls if hasattr(u, "isLocalFile") and u.isLocalFile()]
+    if not local_paths:
+        return False
+    allowed = allowed_types or {"image", "video"}
+    has_dir = any(Path(p).is_dir() for p in local_paths)
+    if not has_dir and len(local_paths) <= 64:
+        files = extract_dropped_media(local_paths, allowed)
+        if files:
+            on_files(files)
+            return True
+        return False
+
+    workers: List[AsyncMediaScanWorker] = getattr(owner, "_scan_workers", None)
+    if workers is None:
+        workers = []
+        setattr(owner, "_scan_workers", workers)
+
+    worker = AsyncMediaScanWorker(local_paths, allowed)
+    workers.append(worker)
+    worker.filesReady.connect(on_files)
+
+    def _done(w: AsyncMediaScanWorker = worker) -> None:
+        if w in workers:
+            workers.remove(w)
+        w.deleteLater()
+
+    worker.finished.connect(_done)
+    owner.destroyed.connect(lambda _obj=None, w=worker: retire_qthread(w, wait_ms=20))
+    worker.start()
+    return True
+
+
 class DropListWidget(QListWidget):
     """支持直接拖动文件/文件夹进框内的待处理列表控件（带空态提示、悬停高亮与大目录后台扫描）。"""
 
@@ -120,24 +160,8 @@ class DropListWidget(QListWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.viewport().update()
-        local_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        if not local_paths:
-            return
-        has_dir = any(Path(p).is_dir() for p in local_paths)
-        if not has_dir and len(local_paths) <= 64:
-            files = extract_dropped_media(local_paths, self._allowed)
-            if files:
-                self.filesDropped.emit(files)
-                event.acceptProposedAction()
-            return
-
-        # 包含文件夹或大批量文件时交由后台线程扫描，主界面保持流畅响应
-        worker = AsyncMediaScanWorker(local_paths, self._allowed)
-        self._scan_workers.append(worker)
-        worker.filesReady.connect(self.filesDropped.emit)
-        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
-        worker.start()
-        event.acceptProposedAction()
+        if dispatch_dropped_urls(self, event.mimeData().urls(), self._allowed, self.filesDropped.emit):
+            event.acceptProposedAction()
 
     def _cleanup_worker(self, worker: AsyncMediaScanWorker) -> None:
         if worker in self._scan_workers:

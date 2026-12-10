@@ -390,24 +390,46 @@ class PerspectiveDialog(QDialog):
             ensure_even=params.ensure_even_size,
         )
 
+        from concurrent.futures import ThreadPoolExecutor
         from core.media_info import probe_media
         from core.perspective import resolve_points_for_shape
 
         ref_h, ref_w = self._frame_bgr.shape[:2]
+        with ThreadPoolExecutor(max_workers=4) as probe_pool:
+            probed_infos = list(probe_pool.map(probe_media, self._files))
+
+        if len(self._files) > 1:
+            sizes = {(fi.width or ref_w, fi.height or ref_h) for fi in probed_infos}
+            diff_note = "检测到分辨率/宽高比不一致，" if len(sizes) > 1 else ""
+            ans = QMessageBox.question(
+                self,
+                "批量透视构图确认",
+                f"当前待处理共 {len(self._files)} 个文件（{diff_note}仅预览了首张构图）。\n"
+                "是否将当前归一化四角点统一套用到整批素材？若各素材视角不同，请点「No」逐个确认。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
         self.result_tasks = []
-        for fpath in self._files:
-            # 对同批中不同分辨率素材（如 4K 与 1080p）按各自实际分辨率缩放四点并计算精确输出尺寸
-            f_info = probe_media(fpath)
+        for fpath, f_info in zip(self._files, probed_infos):
+            # 统一换算为归一化坐标契约 (MF-16)，兼容跨分辨率批量安全映射
             tw = f_info.width if f_info.width > 0 else ref_w
             th = f_info.height if f_info.height > 0 else ref_h
             mapped_pts = resolve_points_for_shape(params, (th, tw))
+            norm_pts = tuple(
+                (float(p[0]) / float(max(1, tw)), float(p[1]) / float(max(1, th)))
+                for p in mapped_pts
+            )
             file_params = PerspectiveParams(
-                points=tuple((float(p[0]), float(p[1])) for p in mapped_pts),  # type: ignore[arg-type]
+                points=norm_pts,  # type: ignore[arg-type]
                 aspect_mode=params.aspect_mode,
                 custom_width=params.custom_width,
                 custom_height=params.custom_height,
                 enhance_mode=params.enhance_mode,
                 ensure_even_size=params.ensure_even_size,
+                normalized=True,
                 reference_size=(tw, th),
             )
             f_out_w, f_out_h = compute_output_size(

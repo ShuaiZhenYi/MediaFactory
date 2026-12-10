@@ -33,7 +33,9 @@ from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media, extract_vide
 from core.perspective import PerspectiveParams, detect_quad_auto, order_quad_points, resolve_points_for_shape, warp_perspective_image
 from core.undistort import DistortionDiagnosis, UndistortParams, auto_estimate_distortion, diagnosis_to_params, undistort_image
 from core.video_ops import VideoProcessOptions
+from concurrent.futures import ThreadPoolExecutor
 from .interactive_canvas import CompareCanvas, QuadSelectCanvas, bgr_to_qpixmap
+from .thread_guard import retire_qthread
 
 
 class _DiagThread(QThread):
@@ -120,16 +122,9 @@ class CombinedWorkflowDialog(QDialog):
             if w is not None and w not in workers:
                 workers.append(w)
         self._worker = None
-        for w in workers:
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
-                w.requestInterruption()
-                w.quit()
-                w.wait(5000)
         self._retired_workers.clear()
+        for w in workers:
+            retire_qthread(w, wait_ms=50)
 
     def done(self, result: int) -> None:
         self._shutdown_workers()
@@ -479,18 +474,39 @@ class CombinedWorkflowDialog(QDialog):
         ref_h, ref_w = self._undist_bgr.shape[:2]
         u_desc = f"Lensfun:{u_p.lensfun_name}" if u_p.has_lensfun() else f"k1={u_p.k1:+.2f}"
 
+        # 有界并发探测，避免批量文件在主线程串行卡顿 (MF-17)
+        with ThreadPoolExecutor(max_workers=4) as probe_pool:
+            probed_infos = list(probe_pool.map(probe_media, self._files))
+
+        if len(self._files) > 1:
+            sizes = {(fi.width or ref_w, fi.height or ref_h) for fi in probed_infos}
+            diff_note = "检测到分辨率/宽高比不一致，" if len(sizes) > 1 else ""
+            ans = QMessageBox.question(
+                self,
+                "批量透视构图确认",
+                f"当前待处理共 {len(self._files)} 个文件（{diff_note}仅预览了首帧构图）。\n"
+                "是否将当前归一化四角点统一套用到整批素材？若各素材拍摄角度不同，请点「No」分批逐个确认。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
         self.result_tasks = []
-        for fpath in self._files:
-            # 批量中不同分辨率素材按自身实际分辨率安全缩放四点，防止取错区域或越界
-            f_info = probe_media(fpath)
+        for fpath, f_info in zip(self._files, probed_infos):
             tw = f_info.width if f_info.width > 0 else ref_w
             th = f_info.height if f_info.height > 0 else ref_h
             mapped = resolve_points_for_shape(p_p, (th, tw))
+            norm_pts = tuple(
+                (float(pt[0]) / float(max(1, tw)), float(pt[1]) / float(max(1, th)))
+                for pt in mapped
+            )
             file_p = PerspectiveParams(
-                points=tuple((float(pt[0]), float(pt[1])) for pt in mapped),  # type: ignore[arg-type]
+                points=norm_pts,  # type: ignore[arg-type]
                 aspect_mode=p_p.aspect_mode,
                 enhance_mode=p_p.enhance_mode,
                 ensure_even_size=p_p.ensure_even_size,
+                normalized=True,
                 reference_size=(tw, th),
             )
             if self._media_type == "image":

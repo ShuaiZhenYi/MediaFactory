@@ -44,6 +44,8 @@ from .video_io import (
     drain_queue,
     get_with_abort,
     put_with_abort,
+    resolve_container_video_codec,
+    select_container_audio_args,
     terminate_process_safely,
 )
 
@@ -63,8 +65,12 @@ class TrackCropParams:
     init_bbox: BBox
     # 初始选框所在的视频帧号（图片为 0）
     init_frame_idx: int = 0
+    # 初始选框所在的视频源时间戳（秒）；VFR 素材上优先按时间戳映射至 CFR 帧号，杜绝锚点错帧 (REG-05)
+    init_time_sec: Optional[float] = None
     # 可选中途手动纠偏关键帧 {frame_idx: (x, y, w, h)}
     keyframes: Dict[int, BBox] = field(default_factory=dict)
+    # 可选关键帧时间戳映射 {time_sec: (x, y, w, h)}，在 VFR 重采样流上精准对齐
+    keyframe_times: Dict[float, BBox] = field(default_factory=dict)
     # 目标输出比例: "9:16" | "1:1" | "16:9" | "4:3" | "3:4" | "free"
     aspect_mode: str = "9:16"
     # 构图缩放/留白倍率
@@ -96,25 +102,27 @@ class TrackTrajectoryReport:
 
 
 def detect_subject_boxes(img_bgr: np.ndarray) -> List[Tuple[BBox, str]]:
-    """自动检测画面中的人物（优先人脸扩肩胸框，其次 HOG 全身行人），返回 [((x,y,w,h), 标签), ...]。"""
+    """自动检测画面中的人物（优先人脸扩肩胸框，其次 HOG 全身行人，若环境缺级联分类器则启用肤色与轮廓启发式兜底）。"""
     h, w = img_bgr.shape[:2]
     scale = min(1.0, 800.0 / max(h, w))
     small = cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else img_bgr
+    sh, sw = small.shape[:2]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
 
     results: List[Tuple[BBox, str]] = []
 
-    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    if os.path.exists(cascade_path):
-        face_cls = cv2.CascadeClassifier(cascade_path)
-        faces = face_cls.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(28, 28))
-        for fx, fy, fw, fh in faces:
-            bx = max(0.0, (fx - fw * 0.65) / scale)
-            by = max(0.0, (fy - fh * 0.45) / scale)
-            bw = min(float(w) - bx, (fw * 2.3) / scale)
-            bh = min(float(h) - by, (fh * 2.8) / scale)
-            results.append(((bx, by, bw, bh), "检测到人物(人脸)"))
+    if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if os.path.exists(cascade_path):
+            face_cls = cv2.CascadeClassifier(cascade_path)
+            faces = face_cls.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(28, 28))
+            for fx, fy, fw, fh in faces:
+                bx = max(0.0, (fx - fw * 0.65) / scale)
+                by = max(0.0, (fy - fh * 0.45) / scale)
+                bw = min(float(w) - bx, (fw * 2.3) / scale)
+                bh = min(float(h) - by, (fh * 2.8) / scale)
+                results.append(((bx, by, bw, bh), "检测到人物(人脸)"))
 
     if not results:
         try:
@@ -129,6 +137,33 @@ def detect_subject_boxes(img_bgr: np.ndarray) -> List[Tuple[BBox, str]]:
                 bw = min(float(w) - bx, rw / scale)
                 bh = min(float(h) - by, rh / scale)
                 results.append(((bx, by, bw, bh), "检测到人物(全身)"))
+        except Exception:
+            pass
+
+    if not results:
+        # OpenCV 5.0 等环境缺少 CascadeClassifier 时的轻量 YCrCb 肤色轮廓兜底检测
+        try:
+            ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+            mask = cv2.inRange(ycrcb, np.array([30, 133, 77], dtype=np.uint8), np.array([245, 175, 128], dtype=np.uint8))
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k, iterations=2)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_area = float(sw * sh) * 0.012
+            for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
+                area = float(cv2.contourArea(cnt))
+                if area < min_area:
+                    continue
+                fx, fy, fw, fh = cv2.boundingRect(cnt)
+                ar = fw / max(1.0, float(fh))
+                if not (0.45 <= ar <= 1.6):
+                    continue
+                bx = max(0.0, (fx - fw * 0.55) / scale)
+                by = max(0.0, (fy - fh * 0.30) / scale)
+                bw = min(float(w) - bx, (fw * 2.1) / scale)
+                bh = min(float(h) - by, (fh * 2.4) / scale)
+                results.append(((bx, by, bw, bh), "检测到人物(轮廓估计)"))
+                break
         except Exception:
             pass
 
@@ -745,6 +780,7 @@ def track_video_trajectory_with_status(
     cancel_event: Optional[threading.Event] = None,
     track_max_width: int = 640,
     prefix_mem_budget_bytes: int = 96 * 1024 * 1024,
+    prefix_disk_budget_bytes: int = 512 * 1024 * 1024,
 ) -> Tuple[List[BBox], List[bool], TrackTrajectoryReport, Tuple[int, int, float]]:
     """高速扫描整段视频生成逐帧目标追踪框 + 丢失状态标记 + 重捕获统计。
 
@@ -773,7 +809,14 @@ def track_video_trajectory_with_status(
         small_h = max(64, int(round(src_h * scale)))
 
         key_map: Dict[int, BBox] = dict(params.keyframes)
-        anchor_idx = max(0, int(params.init_frame_idx))
+        if params.keyframe_times and fps > 0:
+            for t_sec, kbox in params.keyframe_times.items():
+                mapped_idx = max(0, int(round(float(t_sec) * fps)))
+                key_map[mapped_idx] = kbox
+        if params.init_time_sec is not None and fps > 0:
+            anchor_idx = max(0, int(round(float(params.init_time_sec) * fps)))
+        else:
+            anchor_idx = max(0, int(params.init_frame_idx))
         key_map[anchor_idx] = params.init_bbox
 
         def _scale_box(b: BBox, s: float) -> BBox:
@@ -824,6 +867,8 @@ def track_video_trajectory_with_status(
         small_frame_bytes = max(1, small_w * small_h * 3)
         use_disk_prefix = (anchor_idx + 1) * small_frame_bytes > max(small_frame_bytes, int(prefix_mem_budget_bytes))
         prefix_tmp_dir: Optional[Path] = Path(tempfile.mkdtemp(prefix="mf_trk_pre_")) if use_disk_prefix else None
+        prefix_disk_used = 0
+        prefix_disk_limit = max(1024, int(prefix_disk_budget_bytes))
         prefix_mem: List[np.ndarray] = []
         anchor_small: Optional[np.ndarray] = None
         last_small: Optional[np.ndarray] = None
@@ -847,9 +892,18 @@ def track_video_trajectory_with_status(
 
                 if idx < anchor_idx:
                     if prefix_tmp_dir is not None:
-                        ok_w = cv2.imwrite(str(prefix_tmp_dir / f"{idx:07d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        jpg_p = prefix_tmp_dir / f"{idx:07d}.jpg"
+                        ok_w = cv2.imwrite(str(jpg_p), small, [cv2.IMWRITE_JPEG_QUALITY, 85])
                         if not ok_w:
                             raise IOError(f"写入追踪前缀缓存帧失败: {idx}")
+                        try:
+                            prefix_disk_used += jpg_p.stat().st_size
+                        except OSError:
+                            pass
+                        if prefix_disk_used > prefix_disk_limit:
+                            raise RuntimeError(
+                                f"追踪前缀磁盘缓存超过配额上限 ({prefix_disk_limit // (1024 * 1024)} MiB)，请将锚点移近视频开头或先裁剪片段。"
+                            )
                     else:
                         prefix_mem.append(small)
                     boxes.append(params.init_bbox)
@@ -882,19 +936,20 @@ def track_video_trajectory_with_status(
             if n_frames == 0:
                 return [], [], TrackTrajectoryReport(), (src_w, src_h, fps)
 
-            # 若 anchor_idx 超出实际总帧数，自动回退到最后一帧作为锚点
-            eff_anchor = min(anchor_idx, n_frames - 1)
-            if not fwd_initialized:
-                anchor_small = last_small
-                assert anchor_small is not None
-                boxes[eff_anchor] = key_map.get(eff_anchor, params.init_bbox)
-                lost_flags[eff_anchor] = False
+            # 若 anchor_idx 超出实际可解码帧数（锚点帧缺失），严禁静默套用旧框到尾帧，要求用户重新确认
+            if not fwd_initialized or anchor_small is None:
+                raise ValueError(
+                    f"锚点帧 #{anchor_idx} 超出视频实际可读帧数 ({n_frames})，请重新定位有效画面帧并确认目标框。"
+                )
 
-            reacq_total = fwd.reacquired_events if fwd_initialized else 0
+            eff_anchor = anchor_idx
+            reacq_total = fwd.reacquired_events
             if eff_anchor > 0 and anchor_small is not None:
                 bwd = SmartHybridTracker()
                 anchor_box = key_map.get(eff_anchor, params.init_bbox)
                 bwd.init(anchor_small, _scale_box(anchor_box, scale))
+                bwd_last_rep = time.perf_counter()
+                bwd_done = 0
                 for bi in range(eff_anchor - 1, -1, -1):
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("任务已取消")
@@ -913,6 +968,12 @@ def track_video_trajectory_with_status(
                         sb, _ = bwd.update(sm_b, allow_scale=params.dynamic_zoom, enable_redetect=params.enable_redetect)
                         boxes[bi] = _scale_box(sb, 1.0 / scale)
                         lost_flags[bi] = bwd.is_lost
+                    bwd_done += 1
+                    now_b = time.perf_counter()
+                    if progress_cb and (now_b - bwd_last_rep >= 0.2 or bwd_done == eff_anchor):
+                        bwd_last_rep = now_b
+                        pct_b = 32.0 + min(13.0, (bwd_done / max(1, eff_anchor)) * 13.0)
+                        progress_cb(pct_b, f"双向流式追踪（反向回溯 {bwd_done}/{eff_anchor} 帧）")
                 reacq_total += bwd.reacquired_events
 
             report = TrackTrajectoryReport(
@@ -963,7 +1024,8 @@ def crop_single_image_subject(
     x1, y1, cw, ch = compute_crop_box_for_frame(cx, cy, cw, ch, w, h, params.vertical_bias)
     cropped = img[y1 : y1 + ch, x1 : x1 + cw]
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    imwrite_unicode(output_path, cropped, quality=params.image_quality)
+    with staged_output_path(output_path) as staged_out:
+        imwrite_unicode(staged_out, cropped, quality=params.image_quality)
     if progress_cb:
         progress_cb(100.0, f"完成 ({cw}×{ch})")
     return "Smart Subject Crop"
@@ -1034,8 +1096,9 @@ def process_video_track_crop(
         prefer_16bit_hdr=True,
     ) as stream:
         preserve_hdr = bool(stream.hdr_preserved or stream.is_16bit)
+        eff_codec = resolve_container_video_codec(params.output_format, params.video_codec)
         enc = adapt_encoder_for_hdr(
-            params.video_codec,
+            eff_codec,
             info,
             preserve_hdr=preserve_hdr,
             caps=caps,
@@ -1086,14 +1149,23 @@ def process_video_track_crop(
                     "-r", f"{stream.fps:.6f}",
                     "-i", "-",
                 ]
-                has_audio = params.audio_mode != "mute" and (info.has_audio or not info.audio_probed)
-                if has_audio:
-                    cmd += ["-i", input_path, "-map", "0:v:0", "-map", "1:a?"]
+                fmt_low = params.output_format.lower()
+                has_audio = params.audio_mode != "mute" and info.audio_state != "absent"
+                has_subs = fmt_low == "mkv" and bool(info.has_subtitles)
+                if has_audio or has_subs:
+                    expected_dur = (total_n / stream.fps) if (total_n > 0 and stream.fps > 0) else info.duration_sec
+                    if expected_dur > 0:
+                        cmd += ["-t", f"{expected_dur:.3f}"]
+                    cmd += ["-i", input_path, "-map", "0:v:0"]
+                    if has_audio:
+                        cmd += ["-map", "1:a?"]
+                    if has_subs:
+                        cmd += ["-map", "1:s?", "-c:s", "copy"]
                 cmd += list(enc["args"])
                 cmd += color_args
                 if has_audio:
-                    # 不加 -shortest，避免短音轨截断视频尾部
-                    cmd += ["-c:a", "copy"]
+                    # 根据源/目标容器安全选择音频参数且不加 -shortest，避免短音轨截断尾部或跨容器 copy 崩溃
+                    cmd += select_container_audio_args(input_path, params.output_format, params.audio_mode)
                 else:
                     cmd += ["-an"]
                 if params.output_format.lower() in ("mp4", "mov"):
@@ -1128,7 +1200,7 @@ def process_video_track_crop(
                         patch = patch.astype(expected_dtype)
                     try:
                         proc.stdin.write(memoryview(np.ascontiguousarray(patch)))
-                    except BrokenPipeError:
+                    except (BrokenPipeError, OSError):
                         stop_reader.set()
                         break
                     processed += 1
@@ -1162,14 +1234,16 @@ def process_video_track_crop(
             return engine_tag
         except BaseException:
             stop_reader.set()
+            stream.abort()
             drain_queue(frame_q)
             terminate_process_safely(proc)
             raise
         finally:
             stop_reader.set()
+            stream.abort()
             drain_queue(frame_q)
             if rt.is_alive():
-                rt.join(timeout=2.0)
+                rt.join(timeout=5.0)
             terminate_process_safely(proc)
             if stderr_drainer is not None:
                 stderr_drainer.join(timeout=1.0)

@@ -35,7 +35,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.enhance_ops import EnhanceParams
 from core.hardware import HardwareSettings
+from core.image_ops import ImageProcessOptions
 from core.media_info import IMAGE_EXTS, VIDEO_EXTS, classify_media
 from core.pipeline import (
     STEP_META,
@@ -49,6 +51,7 @@ from .drop_helpers import DropListWidget
 from .enhance_dialog import EnhanceDialog
 from .perspective_dialog import PerspectiveDialog
 from .track_crop_dialog import TrackCropDialog
+from .thread_guard import retire_qthread
 from .undistort_dialog import UndistortDialog
 
 
@@ -374,14 +377,16 @@ class PipelineDialog(QDialog):
                         fresh.options.auto_detect_undistort = getattr(s.options, "auto_detect_undistort", True)
                     s = fresh
             elif s.kind == "enhance" and isinstance(s.options, EnhanceParams):
-                if self._media_type == "image" and s.options.model_name == "realesr-animevideov3":
-                    s.options.model_name = "realesrgan-x4plus"
+                from core.enhance_ops import DEFAULT_PHOTO_MODEL, DEFAULT_VIDEO_MODEL
+
+                if self._media_type == "image" and s.options.model_name in (DEFAULT_VIDEO_MODEL, "span-x2-fast"):
+                    s.options.model_name = DEFAULT_PHOTO_MODEL
                     s.options.output_format = "png"
-                    s.summary = f"Real-ESRGAN GPU AI · {s.options.scale_factor:g}x (realesrgan-x4plus)"
-                elif self._media_type == "video" and s.options.model_name == "realesrgan-x4plus":
-                    s.options.model_name = "realesr-animevideov3"
+                    s.summary = f"新一代 ONNX AI · {s.options.scale_factor:g}x ({DEFAULT_PHOTO_MODEL})"
+                elif self._media_type == "video" and s.options.model_name in (DEFAULT_PHOTO_MODEL, "purephoto-realplksr", "realwebphoto-v4-dat2"):
+                    s.options.model_name = DEFAULT_VIDEO_MODEL
                     s.options.output_format = "mp4"
-                    s.summary = f"Real-ESRGAN GPU AI · {s.options.scale_factor:g}x (realesr-animevideov3)"
+                    s.summary = f"新一代 ONNX AI · {s.options.scale_factor:g}x ({DEFAULT_VIDEO_MODEL})"
             adapted.append(s)
         if adapted:
             self._steps = adapted
@@ -609,16 +614,13 @@ class PipelineDialog(QDialog):
     def _shutdown_worker(self) -> None:
         self._closing = True
         w = self._worker
+        self._worker = None
         if w is not None:
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
+            def _cancel() -> None:
                 w.cancel_event.set()
                 w.supply_confirm_result(None)
-                w.wait(8000)
-            self._worker = None
+
+            retire_qthread(w, cancel_fn=_cancel, wait_ms=50)
 
     def done(self, result: int) -> None:
         self._shutdown_worker()

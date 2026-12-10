@@ -31,7 +31,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from .drop_helpers import extract_dropped_media
+from .drop_helpers import dispatch_dropped_urls, has_droppable_urls
 from .i18n import tr_text
 
 
@@ -115,7 +115,7 @@ class QuadSelectCanvas(QWidget):
         self._pan_start = QPointF()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and extract_dropped_media(event.mimeData().urls()):
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             self._drag_hover = True
             self.update()
             event.acceptProposedAction()
@@ -127,9 +127,7 @@ class QuadSelectCanvas(QWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.update()
-        files = extract_dropped_media(event.mimeData().urls())
-        if files:
-            self.filesDropped.emit(files)
+        if dispatch_dropped_urls(self, event.mimeData().urls(), None, self.filesDropped.emit):
             event.acceptProposedAction()
 
     def set_image(self, img_bgr: np.ndarray, initial_points: Optional[Sequence[Sequence[float]]] = None) -> None:
@@ -396,6 +394,7 @@ class CompareCanvas(QWidget):
     filesDropped = Signal(list)
     opticalCenterChanged = Signal(float, float)  # (cx_norm, cy_norm)
     userLinesChanged = Signal(list)  # List[List[Tuple[float, float]]] 原图预览坐标系下的标定折线
+    curveToggled = Signal(int)  # 用户点击切换第 i 条检测参考线的启用/剔除状态
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -410,6 +409,8 @@ class CompareCanvas(QWidget):
         self._dragging_center = False
         self._drag_hover = False
         self._curves: List[np.ndarray] = []
+        self._curve_active: List[bool] = []
+        self._hover_curve_idx: int = -1
         self._show_curves: bool = True
         self._show_grid: bool = True
         self._left_label: str = "矫正前 · 原图"
@@ -473,7 +474,7 @@ class CompareCanvas(QWidget):
         self.update()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and extract_dropped_media(event.mimeData().urls()):
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             self._drag_hover = True
             self.update()
             event.acceptProposedAction()
@@ -485,9 +486,7 @@ class CompareCanvas(QWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.update()
-        files = extract_dropped_media(event.mimeData().urls())
-        if files:
-            self.filesDropped.emit(files)
+        if dispatch_dropped_urls(self, event.mimeData().urls(), None, self.filesDropped.emit):
             event.acceptProposedAction()
 
     def set_images(self, orig_bgr: np.ndarray, proc_bgr: Optional[np.ndarray] = None, reset_zoom: bool = False) -> None:
@@ -503,9 +502,55 @@ class CompareCanvas(QWidget):
         self._proc_pm = bgr_to_qpixmap(proc_bgr)
         self.update()
 
-    def set_detected_curves(self, curves: List[np.ndarray]) -> None:
+    def set_detected_curves(
+        self,
+        curves: List[np.ndarray],
+        active_mask: Optional[List[bool]] = None,
+    ) -> None:
         self._curves = curves or []
+        if active_mask is not None and len(active_mask) == len(self._curves):
+            self._curve_active = [bool(x) for x in active_mask]
+        else:
+            self._curve_active = [True] * len(self._curves)
+        self._hover_curve_idx = -1
         self.update()
+
+    @staticmethod
+    def _dist_point_to_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+        vx, vy = x2 - x1, y2 - y1
+        l2 = vx * vx + vy * vy
+        if l2 < 1e-6:
+            return ((px - x1) ** 2 + (py - y1) ** 2) ** 0.5
+        t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+        proj_x = x1 + t * vx
+        proj_y = y1 + t * vy
+        return ((px - proj_x) ** 2 + (py - proj_y) ** 2) ** 0.5
+
+    def _hit_test_curve(self, pos: QPointF, rect: QRectF) -> int:
+        if not self._show_curves or not self._curves or rect.width() <= 1 or rect.height() <= 1:
+            return -1
+        lb, rb = self._visible_split_bounds(rect)
+        split_x = lb + (rb - lb) * self._split_ratio
+        if abs(pos.x() - split_x) < 14.0 or pos.x() > split_x:
+            return -1
+        sx = rect.width() / max(1, self._orig_size[0])
+        sy = rect.height() / max(1, self._orig_size[1])
+        best_idx = -1
+        best_dist = 9.0
+        px, py = float(pos.x()), float(pos.y())
+        for idx, curve in enumerate(self._curves):
+            if len(curve) < 2:
+                continue
+            pts_w = [
+                (rect.left() + float(pt[0]) * sx, rect.top() + float(pt[1]) * sy)
+                for pt in curve
+            ]
+            for a, b in zip(pts_w[:-1], pts_w[1:]):
+                d = self._dist_point_to_seg(px, py, a[0], a[1], b[0], b[1])
+                if d < best_dist:
+                    best_dist = d
+                    best_idx = idx
+        return best_idx
 
     def set_overlays(self, show_curves: bool, show_grid: bool) -> None:
         self._show_curves = show_curves
@@ -564,6 +609,14 @@ class CompareCanvas(QWidget):
                     self.setCursor(Qt.CursorShape.CrossCursor)
                     return
 
+            hit_c = self._hit_test_curve(pos, rect)
+            if hit_c >= 0:
+                if 0 <= hit_c < len(self._curve_active):
+                    self._curve_active[hit_c] = not self._curve_active[hit_c]
+                self.update()
+                self.curveToggled.emit(hit_c)
+                return
+
             self._dragging_split = True
             self._update_split(pos.x())
 
@@ -598,9 +651,16 @@ class CompareCanvas(QWidget):
         lb, rb = self._visible_split_bounds(rect)
         split_x = lb + (rb - lb) * self._split_ratio
         if abs(pos.x() - split_x) < 14:
+            if self._hover_curve_idx != -1:
+                self._hover_curve_idx = -1
+                self.update()
             self.setCursor(Qt.CursorShape.SplitHCursor)
         else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+            hit_c = -1 if self._line_cal_mode else self._hit_test_curve(pos, rect)
+            if hit_c != self._hover_curve_idx:
+                self._hover_curve_idx = hit_c
+                self.update()
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hit_c >= 0 else Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self._dragging_split = False
@@ -658,10 +718,18 @@ class CompareCanvas(QWidget):
         if self._show_curves and self._curves:
             sx = rect.width() / max(1, self._orig_size[0])
             sy = rect.height() / max(1, self._orig_size[1])
-            p.setPen(QPen(QColor("#F59E0B"), 2.0))
-            for curve in self._curves:
+            for idx, curve in enumerate(self._curves):
                 if len(curve) < 2:
                     continue
+                is_act = self._curve_active[idx] if idx < len(self._curve_active) else True
+                is_hov = idx == self._hover_curve_idx
+                if is_act:
+                    color = QColor("#34D399") if is_hov else QColor("#10B981")
+                    pen = QPen(color, 3.0 if is_hov else 2.2)
+                else:
+                    color = QColor("#F59E0B") if is_hov else QColor(180, 180, 190, 120)
+                    pen = QPen(color, 2.4 if is_hov else 1.4, Qt.PenStyle.DashLine)
+                p.setPen(pen)
                 path = QPainterPath()
                 path.moveTo(rect.left() + float(curve[0, 0]) * sx, rect.top() + float(curve[0, 1]) * sy)
                 for pt in curve[1:]:
@@ -799,7 +867,7 @@ class SubjectTrackCanvas(QWidget):
         self.update()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and extract_dropped_media(event.mimeData().urls()):
+        if event.mimeData().hasUrls() and has_droppable_urls(event.mimeData().urls()):
             self._drag_hover = True
             self.update()
             event.acceptProposedAction()
@@ -811,9 +879,7 @@ class SubjectTrackCanvas(QWidget):
     def dropEvent(self, event: QDropEvent) -> None:
         self._drag_hover = False
         self.update()
-        files = extract_dropped_media(event.mimeData().urls())
-        if files:
-            self.filesDropped.emit(files)
+        if dispatch_dropped_urls(self, event.mimeData().urls(), None, self.filesDropped.emit):
             event.acceptProposedAction()
 
     def set_frame(

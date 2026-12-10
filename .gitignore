@@ -12,8 +12,9 @@ output/
 config.json
 *.log
 
-# 大体积预训练 AI 模型与二进制引擎（请运行 python setup_engines.py 一键下载）
+# 大体积预训练 AI 模型（请运行 python setup_engines.py 一键下载）
 engines/geocalib/*.onnx
+engines/superres/*.onnx
 engines/realesrgan/
 
 # 临时测试截图与媒体产物

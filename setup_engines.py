@@ -1,17 +1,16 @@
-"""一键初始化 AI 引擎与预训练模型脚本（GeoCalib ONNX + Real-ESRGAN NCNN Vulkan）。
+"""一键初始化 AI 预训练模型脚本（GeoCalib ONNX + 新一代照片/视频 ONNX 超分模型）。
 
 克隆本项目后只需运行一次：
     python setup_engines.py
 
 安全保证：
-- 所有下载产物均先写入临时文件并强制校验固定 SHA-256，校验失败立即丢弃不落盘。
-- ZIP 解压前执行 ZipSlip 路径穿越检查，仅部署白名单文件并逐项核验 SHA-256。
+- 所有模型均锁定固定仓库 commit 与固定 SHA-256 哈希；
+- 下载先写入临时文件并强制校验 SHA-256，通过后再原子部署，损坏/残缺文件会自动重下。
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import tempfile
 import urllib.request
@@ -24,24 +23,36 @@ if str(ROOT) not in sys.path:
 from core.integrity import (
     ENGINES_DIR,
     GEOCALIB_SHA256,
-    REALESRGAN_FILE_SHA256,
-    REALESRGAN_OPTIONAL_DOCS,
+    SUPERRES_DIR,
+    SUPERRES_HF_COMMIT,
+    SUPERRES_HF_REPO,
+    SUPERRES_MODEL_SHA256,
     IntegrityError,
-    safe_extract_zip,
     verify_file_sha256,
     verify_geocalib_integrity,
-    verify_realesrgan_integrity,
+    verify_superres_model_integrity,
 )
 
-# 锁定官方校验版本与可覆盖的环境变量源（仍强制通过 SHA-256 校验）
+GEOCALIB_HF_COMMIT = "be336ae0c41faa403940fc52e5b95deefcd628cc"
 GEOCALIB_URL = os.environ.get(
     "MEDIAFACTORY_GEOCALIB_URL",
-    "https://huggingface.co/strangelab/geocalib-caliscope-fp16-storage/resolve/main/geocalib_fields.onnx",
+    f"https://huggingface.co/strangelab/geocalib-caliscope-fp16-storage/resolve/{GEOCALIB_HF_COMMIT}/geocalib_fields.onnx",
 )
-REALESRGAN_WIN_ZIP = os.environ.get(
-    "MEDIAFACTORY_REALESRGAN_URL",
-    "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip",
-)
+
+SUPERRES_BASE_URL = os.environ.get(
+    "MEDIAFACTORY_SUPERRES_BASE_URL",
+    f"https://huggingface.co/{SUPERRES_HF_REPO}/resolve/{SUPERRES_HF_COMMIT}",
+).rstrip("/")
+
+# 全部 6 款新一代模型（照片旗舰 3 款 + 视频高速 SPAN 3 款）
+SUPERRES_DOWNLOAD_LIST = [
+    ("4xNomos2_hq_dat2_fp32.onnx", "照片旗舰 DAT-2 Transformer (~53 MB)"),
+    ("4xPurePhoto-RealPLSKR.onnx", "照片高速 RealPLKSR (~30 MB)"),
+    ("4xRealWebPhoto_v4_dat2_fp32_opset17.onnx", "照片去压图 DAT-2 (~49 MB)"),
+    ("4xNomos8k_span_otf_weak_fp32_opset17.onnx", "视频均衡高清 SPAN (~1.7 MB)"),
+    ("2x-spanx2-ch48.onnx", "视频极速原生 2x SPAN (~1.7 MB)"),
+    ("4x-ClearRealityV1-fp32-opset17.onnx", "清晰线条 / PPT SPAN (~1.7 MB)"),
+]
 
 
 def _download_with_progress(url: str, dst: Path, label: str) -> None:
@@ -81,53 +92,40 @@ def setup_geocalib() -> None:
     print(f"[完成] GeoCalib 校验通过并保存至: {dst}")
 
 
-def setup_realesrgan() -> None:
-    target_dir = ENGINES_DIR / "realesrgan"
-    if verify_realesrgan_integrity(target_dir, raise_on_error=False):
-        print(f"[已就绪] Real-ESRGAN Vulkan GPU 引擎全部文件 SHA-256 校验通过")
-        return
+def setup_superres_models() -> None:
+    SUPERRES_DIR.mkdir(parents=True, exist_ok=True)
+    total = len(SUPERRES_DOWNLOAD_LIST)
+    print(f"[2/2] 正在初始化新一代照片 / 视频 ONNX 超分模型（共 {total} 个，均校验 SHA-256）...")
 
-    print("[2/2] 正在下载 Real-ESRGAN NCNN Vulkan GPU 引擎 (~50 MB)...")
-    ENGINES_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="mf_dl_esr_", dir=str(ENGINES_DIR)) as tmp:
-        tmp_path = Path(tmp)
-        zip_path = tmp_path / "realesrgan.zip"
-        staging_dir = tmp_path / "extracted"
-        _download_with_progress(REALESRGAN_WIN_ZIP, zip_path, "realesrgan-ncnn-vulkan.zip")
+    for idx, (fname, desc) in enumerate(SUPERRES_DOWNLOAD_LIST, start=1):
+        dst = SUPERRES_DIR / fname
+        if dst.is_file() and verify_superres_model_integrity(dst, raise_on_error=False):
+            print(f"  [{idx}/{total}] [已就绪] {desc}: {fname}")
+            continue
 
-        print("  正在安全解压并逐项校验 SHA-256...")
-        allowed = set(REALESRGAN_FILE_SHA256.keys()) | REALESRGAN_OPTIONAL_DOCS
-        safe_extract_zip(zip_path, staging_dir, allowed_rel_paths=allowed)
-        verify_realesrgan_integrity(staging_dir, raise_on_error=True)
-
-        # 全部校验通过后再原子化部署至目标目录
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for rel in allowed:
-            src_f = staging_dir / rel
-            if src_f.is_file():
-                dst_f = target_dir / rel
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src_f), str(dst_f))
-
-        verify_realesrgan_integrity(target_dir, raise_on_error=True)
-    print(f"[完成] Real-ESRGAN 引擎校验通过并部署至: {target_dir}")
+        expected_sha = SUPERRES_MODEL_SHA256[fname]
+        url = f"{SUPERRES_BASE_URL}/{fname}"
+        print(f"  [{idx}/{total}] 正在下载 {desc}...")
+        with tempfile.TemporaryDirectory(prefix="mf_dl_sr_", dir=str(SUPERRES_DIR)) as tmp:
+            part = Path(tmp) / f"{fname}.part"
+            _download_with_progress(url, part, fname)
+            verify_file_sha256(part, expected_sha, label=f"superres/{fname}", use_cache=False)
+            os.replace(str(part), str(dst))
+        print(f"  [{idx}/{total}] [完成] {fname} 校验通过")
 
 
 def main() -> int:
-    print("=== MediaFactory AI 引擎一键初始化（含 SHA-256 完整性校验）===")
+    print("=== MediaFactory 新一代 AI 模型一键初始化（含固定版本与 SHA-256 校验）===")
     try:
         setup_geocalib()
-        if sys.platform.startswith("win"):
-            setup_realesrgan()
-        else:
-            print("[提示] 非 Windows 环境请从 xinntao/Real-ESRGAN Releases 下载对应平台二进制至 engines/realesrgan/")
+        setup_superres_models()
     except IntegrityError as exc:
         print(f"\n[安全拦截] {exc}")
         return 2
     except Exception as exc:
         print(f"\n[错误] 下载失败: {exc}")
         return 1
-    print("\n全部引擎校验通过并就绪！现在可以运行 `python main.py` 或双击 `start.bat` 启动视界工厂。")
+    print("\n全部新一代 AI 模型校验通过并就绪！现在可以运行 `python main.py` 或双击 `start.bat` 启动视界工厂。")
     return 0
 
 

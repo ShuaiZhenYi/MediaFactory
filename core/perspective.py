@@ -377,15 +377,19 @@ def build_perspective_maps(
         [[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]],
         dtype=np.float32,
     )
-    # 反向单应性矩阵：从输出平面坐标映射回原图坐标
-    H_inv = cv2.getPerspectiveTransform(dst_pts, ordered).astype(np.float64)
+    # 反向单应性矩阵：从输出平面坐标映射回原图坐标（全流程使用 float32 避免 64MP LUT 977MiB 峰值内存）
+    max_pixels = 80_000_000
+    if int(out_w) * int(out_h) > max_pixels:
+        raise ValueError(f"透视输出尺寸过大 ({out_w}×{out_h})，超出单帧内存安全上限 ({max_pixels // 1_000_000} MP)")
 
-    xs = np.arange(out_w, dtype=np.float64)
-    ys = np.arange(out_h, dtype=np.float64)
+    H_inv = cv2.getPerspectiveTransform(dst_pts, ordered).astype(np.float32)
+
+    xs = np.arange(out_w, dtype=np.float32)
+    ys = np.arange(out_h, dtype=np.float32)
     grid_x, grid_y = np.meshgrid(xs, ys)
 
     denom = H_inv[2, 0] * grid_x + H_inv[2, 1] * grid_y + H_inv[2, 2]
-    denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
+    denom = np.where(np.abs(denom) < np.float32(1e-7), np.float32(1e-7), denom)
     map_x = ((H_inv[0, 0] * grid_x + H_inv[0, 1] * grid_y + H_inv[0, 2]) / denom).astype(np.float32)
     map_y = ((H_inv[1, 0] * grid_x + H_inv[1, 1] * grid_y + H_inv[1, 2]) / denom).astype(np.float32)
     return map_x, map_y, (out_w, out_h)

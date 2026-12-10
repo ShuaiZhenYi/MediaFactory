@@ -47,12 +47,14 @@ from core.undistort import (
     auto_estimate_distortion,
     auto_estimate_upright,
     detect_edge_face_boxes,
+    solve_distortion_from_selected_curves,
     solve_distortion_from_user_lines,
     undistort_image,
 )
 from core.video_ops import VideoProcessOptions
 from .crop_origin_widget import CropOriginWidget
 from .interactive_canvas import CompareCanvas
+from .thread_guard import retire_qthread
 
 
 class _DiagnosisWorker(QThread):
@@ -143,6 +145,9 @@ class UndistortDialog(QDialog):
         self._crop_focal_scale: float = 1.0
         self._active_lensfun: Optional[LensfunProfile] = None
         self._lf_search_results: List[LensfunLensEntry] = []
+        self._diag_curves_orig: List[np.ndarray] = []
+        self._diag_curve_inlier_orig: List[bool] = []
+        self._diag_curve_active: List[bool] = []
 
         self.result_tasks: List[Tuple[str, str, str, object, str]] = []
         self.run_immediately: bool = False
@@ -192,6 +197,7 @@ class UndistortDialog(QDialog):
         self.canvas.filesDropped.connect(self._load_files)
         self.canvas.opticalCenterChanged.connect(self._on_canvas_optical_center)
         self.canvas.userLinesChanged.connect(self._on_user_lines_changed)
+        self.canvas.curveToggled.connect(self._on_detected_curve_toggled)
         left_col.addWidget(self.canvas, 1)
 
         overlay_bar = QHBoxLayout()
@@ -218,6 +224,17 @@ class UndistortDialog(QDialog):
         self.btn_clear_line.setVisible(False)
         self.btn_clear_line.clicked.connect(self.canvas.clear_user_lines)
 
+        self.btn_zero_k = QPushButton("仅直线扶正 (k1=0)")
+        self.btn_zero_k.setObjectName("SecondaryBtn")
+        self.btn_zero_k.setToolTip("清零径向弯线畸变 (k1/k2/k3)，仅保留不弯直线的 3D 移轴扶正")
+        self.btn_zero_k.clicked.connect(self._force_zero_bend)
+
+        self.btn_reset_curves = QPushButton("恢复共识线")
+        self.btn_reset_curves.setObjectName("SecondaryBtn")
+        self.btn_reset_curves.setVisible(False)
+        self.btn_reset_curves.setToolTip("恢复自动 RANSAC 共识参考线勾选状态并重算")
+        self.btn_reset_curves.clicked.connect(self._reset_consensus_curves)
+
         btn_reset_zoom = QPushButton("复位缩放")
         btn_reset_zoom.setObjectName("SecondaryBtn")
         btn_reset_zoom.clicked.connect(self.canvas.reset_view)
@@ -227,6 +244,8 @@ class UndistortDialog(QDialog):
         overlay_bar.addWidget(self.btn_line_cal)
         overlay_bar.addWidget(self.btn_undo_line)
         overlay_bar.addWidget(self.btn_clear_line)
+        overlay_bar.addWidget(self.btn_zero_k)
+        overlay_bar.addWidget(self.btn_reset_curves)
         overlay_bar.addStretch(1)
         overlay_bar.addWidget(btn_reset_zoom)
         left_col.addLayout(overlay_bar)
@@ -299,8 +318,8 @@ class UndistortDialog(QDialog):
         self.diag_reason_lbl.setMinimumHeight(38)
         dc_lay.addWidget(self.diag_reason_lbl)
 
-        self.chk_auto_full = QCheckBox("AI 诊断后自动联动扶正与广角防拉肥（推荐，一步到位）")
-        self.chk_auto_full.setChecked(True)
+        self.chk_auto_full = QCheckBox("AI 诊断后自动叠加 3D 仰俯梯形扶正（纯建筑仰拍专用，带人像建议关闭）")
+        self.chk_auto_full.setChecked(False)
         dc_lay.addWidget(self.chk_auto_full)
         right_col.addWidget(diag_card)
 
@@ -319,6 +338,8 @@ class UndistortDialog(QDialog):
         lf_pick_row = QHBoxLayout()
         self.lf_combo = QComboBox()
         self.lf_combo.setMinimumWidth(140)
+        self.lf_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.lf_combo.setMinimumContentsLength(14)
         btn_lf_apply = QPushButton("套用")
         btn_lf_apply.setObjectName("PrimaryBtn")
         btn_lf_apply.clicked.connect(self._apply_selected_lensfun)
@@ -351,8 +372,8 @@ class UndistortDialog(QDialog):
         self.k3_slider, self.k3_spin = self._make_slider_spin(-150, 150, -0.15, 0.15, 0.005, 3, 1000.0)
         form.addRow("四角胡须 k3:", self._pack_row(self.k3_slider, self.k3_spin))
 
-        self.chk_autocrop = QCheckBox("自动裁切边缘黑角（取消勾选可看完整弯曲边界）")
-        self.chk_autocrop.setChecked(True)
+        self.chk_autocrop = QCheckBox("自动裁切边缘黑边（默认保留黑边以便观察真实变形程度）")
+        self.chk_autocrop.setChecked(False)
         self.chk_autocrop.toggled.connect(lambda _: self._debounce.start())
         form.addRow("", self.chk_autocrop)
 
@@ -384,9 +405,10 @@ class UndistortDialog(QDialog):
         uf.addRow("地平线 Roll:", self._pack_row(self.roll_slider, self.roll_spin))
 
         self.vol_mode_combo = QComboBox()
-        self.vol_mode_combo.addItem("绝对保直线模式（推荐，横竖斜线保持笔直）", "rectilinear")
-        self.vol_mode_combo.addItem("纯局部护脸（背景直线不弯，靠边人脸自然回正）", "portrait_mesh")
-        self.vol_mode_combo.addItem("全局广角体积压缩 Panini（压边缘拉宽，微弯横线）", "dxo_adaptive")
+        self.vol_mode_combo.addItem("绝对保直线（纯光学去畸变，不改边缘比例）", "rectilinear")
+        self.vol_mode_combo.addItem("球极保角（广角合影/边缘人防拉肥拉歪，推荐）", "stereographic")
+        self.vol_mode_combo.addItem("局部共形护脸（背景直线不弯，仅修复边缘人头肩拉伸）", "portrait_mesh")
+        self.vol_mode_combo.addItem("Panini 广角体积压缩（保竖线笔直，微弯横线）", "dxo_adaptive")
         self.vol_mode_combo.currentIndexChanged.connect(self._on_vol_mode_changed)
         uf.addRow("边缘防拉肥模式:", self.vol_mode_combo)
 
@@ -545,8 +567,9 @@ class UndistortDialog(QDialog):
             self._set_pair(self.vol_slider, self.vol_spin, 0.0, 100.0)
             self._updating_controls = False
         elif mode != "rectilinear" and self.vol_spin.value() < 0.01:
+            default_strength = 0.65 if mode == "stereographic" else (0.55 if mode == "portrait_mesh" else 0.45)
             self._updating_controls = True
-            self._set_pair(self.vol_slider, self.vol_spin, 0.40, 100.0)
+            self._set_pair(self.vol_slider, self.vol_spin, default_strength, 100.0)
             self._updating_controls = False
         self._debounce.start()
 
@@ -558,7 +581,7 @@ class UndistortDialog(QDialog):
         if sp is self.eq35_spin:
             self._focal_scale = max(0.28, min(3.5, float(sp.value()) / 36.0))
         if sp is self.vol_spin and sp.value() > 0.01 and str(self.vol_mode_combo.currentData()) == "rectilinear":
-            target = "portrait_mesh" if self._cached_face_boxes else "dxo_adaptive"
+            target = "stereographic"
             idx = self.vol_mode_combo.findData(target)
             if idx >= 0:
                 self._updating_controls = True
@@ -715,6 +738,52 @@ class UndistortDialog(QDialog):
         except Exception:
             pass
 
+    def _force_zero_bend(self) -> None:
+        self._active_lensfun = None
+        self.lf_active_lbl.setText("当前模式：📐 纯直线 3D 移轴扶正（已锁定 k1=0 防拉弯）")
+        self._set_k_values(0.0, 0.0, 0.0)
+        self.diag_type_lbl.setText("📐 已锁定 k1=0（所有直线严格保持笔直）")
+        self.diag_reason_lbl.setText("已清零径向弯线系数 (k1/k2/k3)，仅保留不弯直线的 3D 移轴透视扶正。")
+        self._refresh_preview()
+
+    def _reset_consensus_curves(self) -> None:
+        if not self._diag_curves_orig or self._frame_bgr is None or self._preview_src is None:
+            return
+        self._diag_curve_active = list(self._diag_curve_inlier_orig)
+        sx = self._preview_src.shape[1] / float(self._frame_bgr.shape[1])
+        sy = self._preview_src.shape[0] / float(self._frame_bgr.shape[0])
+        scaled_curves = [c * np.array([sx, sy], dtype=np.float32) for c in self._diag_curves_orig]
+        self.canvas.set_detected_curves(scaled_curves, list(self._diag_curve_active))
+        self._recompute_from_active_curves()
+
+    def _on_detected_curve_toggled(self, idx: int) -> None:
+        if 0 <= idx < len(self._diag_curve_active):
+            self._diag_curve_active[idx] = not self._diag_curve_active[idx]
+            self._recompute_from_active_curves()
+
+    def _recompute_from_active_curves(self) -> None:
+        if self._frame_bgr is None or not self._diag_curves_orig:
+            return
+        cropped = self.chk_cropped_mode.isChecked()
+        eff_f = self._crop_focal_scale if cropped else self._focal_scale
+        k1, k2, k3, imp, cnt = solve_distortion_from_selected_curves(
+            self._frame_bgr.shape[:2],
+            self._diag_curves_orig,
+            self._diag_curve_active,
+            cx_norm=self._cx_norm if cropped else 0.5,
+            cy_norm=self._cy_norm if cropped else 0.5,
+            focal_scale=eff_f,
+        )
+        self._active_lensfun = None
+        self.lf_active_lbl.setText("当前模式：🖱️ 交互筛选参考线求解 (k1/k2/k3)")
+        self._set_k_values(k1, k2, k3)
+        self.diag_type_lbl.setText(f"🖱️ 已基于 {cnt} 条选中参考线重算畸变")
+        self.diag_reason_lbl.setText(
+            f"当前启用 {cnt}/{len(self._diag_curves_orig)} 条参考线（左键点击画布绿色/灰色线可即时切换）："
+            f"k1={k1:+.3f}, k2={k2:+.3f}，直线度提升 {imp * 100:.1f}%。"
+        )
+        self._refresh_preview()
+
     # ---------- 画线亚像素标定 ----------
 
     def _on_line_cal_toggled(self, checked: bool) -> None:
@@ -750,19 +819,7 @@ class UndistortDialog(QDialog):
     # ---------- 后台线程安全生命周期管理 ----------
 
     def _retire_worker(self, worker: Optional[QThread]) -> None:
-        if worker is None:
-            return
-        try:
-            worker.disconnect()
-        except Exception:
-            pass
-        if worker.isRunning():
-            worker.requestInterruption()
-            if worker not in self._retired_workers:
-                self._retired_workers.append(worker)
-                worker.finished.connect(lambda w=worker: self._cleanup_retired_worker(w))
-        else:
-            worker.deleteLater()
+        retire_qthread(worker, wait_ms=30)
 
     def _cleanup_retired_worker(self, worker: QThread) -> None:
         if worker in self._retired_workers:
@@ -778,16 +835,13 @@ class UndistortDialog(QDialog):
                 workers.append(w)
         self._worker = None
         self._up_worker = None
-        for w in workers:
-            try:
-                w.disconnect()
-            except Exception:
-                pass
-            if w.isRunning():
-                w.requestInterruption()
-                w.quit()
-                w.wait(5000)
         self._retired_workers.clear()
+        for w in workers:
+            retire_qthread(w, wait_ms=50)
+
+    def close(self) -> bool:
+        self._shutdown_all_workers()
+        return super().close()
 
     def done(self, result: int) -> None:
         self._shutdown_all_workers()
@@ -943,11 +997,19 @@ class UndistortDialog(QDialog):
         self.diag_exif_lbl.setText(f"相机/镜头：{diag.exif_summary}")
         self.diag_reason_lbl.setText(diag.reason)
 
+        self._diag_curves_orig = [np.asarray(c, dtype=np.float32) for c in diag.detected_curves]
+        if len(diag.curve_inlier_mask) == len(self._diag_curves_orig):
+            self._diag_curve_inlier_orig = [bool(x) for x in diag.curve_inlier_mask]
+        else:
+            self._diag_curve_inlier_orig = [True] * len(self._diag_curves_orig)
+        self._diag_curve_active = list(self._diag_curve_inlier_orig)
+        self.btn_reset_curves.setVisible(bool(self._diag_curves_orig))
+
         if self._frame_bgr is not None and self._preview_src is not None:
             sx = self._preview_src.shape[1] / float(self._frame_bgr.shape[1])
             sy = self._preview_src.shape[0] / float(self._frame_bgr.shape[0])
-            scaled_curves = [c * np.array([sx, sy], dtype=np.float32) for c in diag.detected_curves]
-            self.canvas.set_detected_curves(scaled_curves)
+            scaled_curves = [c * np.array([sx, sy], dtype=np.float32) for c in self._diag_curves_orig]
+            self.canvas.set_detected_curves(scaled_curves, list(self._diag_curve_active))
 
         if self.chk_cropped_mode.isChecked():
             self._cx_norm = diag.recommended_cx
@@ -970,8 +1032,8 @@ class UndistortDialog(QDialog):
             self.lf_active_lbl.setText("当前模式：AI 融合全阶多项式 (k1/k2/k3)")
             self._set_k_values(diag.recommended_k1, diag.recommended_k2, diag.recommended_k3)
 
+        self._updating_controls = True
         if self.chk_auto_full.isChecked():
-            self._updating_controls = True
             self._set_pair(self.pitch_slider, self.pitch_spin, diag.recommended_pitch_deg, 10.0)
             self._set_pair(self.yaw_slider, self.yaw_spin, 0.0, 10.0)
             self._set_pair(self.roll_slider, self.roll_spin, diag.recommended_roll_deg, 10.0)
@@ -979,7 +1041,15 @@ class UndistortDialog(QDialog):
             m_idx = self.vol_mode_combo.findData(diag.recommended_volume_mode)
             if m_idx >= 0:
                 self.vol_mode_combo.setCurrentIndex(m_idx)
-            self._updating_controls = False
+        else:
+            self._set_pair(self.pitch_slider, self.pitch_spin, 0.0, 10.0)
+            self._set_pair(self.yaw_slider, self.yaw_spin, 0.0, 10.0)
+            self._set_pair(self.roll_slider, self.roll_spin, 0.0, 10.0)
+            self._set_pair(self.vol_slider, self.vol_spin, 0.0, 100.0)
+            m_idx = self.vol_mode_combo.findData("rectilinear")
+            if m_idx >= 0:
+                self.vol_mode_combo.setCurrentIndex(m_idx)
+        self._updating_controls = False
 
         self._refresh_preview()
 

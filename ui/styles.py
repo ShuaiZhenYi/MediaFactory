@@ -234,10 +234,10 @@ QSlider::handle:horizontal {
 QSlider::handle:horizontal:hover { background: #EFF6FF; }
 
 QProgressBar {
-    border: none; border-radius: 4px; background-color: #ECECEF;
-    text-align: center; font-weight: 600; font-size: 11px; color: #3F3F46; height: 16px;
+    border: none; border-radius: 4px; background-color: #E4E4E7;
+    text-align: center; font-weight: 700; font-size: 11px; color: #18181B; height: 16px;
 }
-QProgressBar::chunk { background-color: #2563EB; border-radius: 4px; }
+QProgressBar::chunk { background-color: #60A5FA; border-radius: 4px; }
 QFrame#DiagCard { background-color: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 10px; }
 
 QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 0; }
@@ -402,10 +402,10 @@ QSlider::handle:horizontal {
 QSlider::handle:horizontal:hover { background: #FFFFFF; }
 
 QProgressBar {
-    border: none; border-radius: 4px; background-color: #222227;
-    text-align: center; font-weight: 600; font-size: 11px; color: #E4E4E7; height: 16px;
+    border: none; border-radius: 4px; background-color: #27272D;
+    text-align: center; font-weight: 700; font-size: 11px; color: #FFFFFF; height: 16px;
 }
-QProgressBar::chunk { background-color: #3B82F6; border-radius: 4px; }
+QProgressBar::chunk { background-color: #2563EB; border-radius: 4px; }
 QFrame#DiagCard { background-color: #18181C; border: 1px solid #282830; border-radius: 10px; }
 
 /* 极细隐形滚动条 */

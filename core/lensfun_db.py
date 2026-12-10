@@ -119,7 +119,18 @@ class LensfunProfile:
 
 
 def _norm_tokens(text: str) -> List[str]:
-    return [t for t in re.split(r"[^a-z0-9.]+", text.lower()) if t]
+    """规范化镜头与机身型号分词：统一 mm、f/光圈、型号数字拆分与常见品牌别名，提高 EXIF 模糊命中率。"""
+    s = (text or "").lower()
+    s = re.sub(r"\b1\s*:\s*(\d+(?:\.\d+)?)", r"f\1", s)
+    s = re.sub(r"\bf\s*/\s*(\d+(?:\.\d+)?)", r"f\1", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*mm\b", r"\1", s)
+    s = re.sub(r"\b(ef|rf|fe|af|dx|fx|gm|is|usm|stm|vr|oss)(\d)", r"\1 \2", s)
+    s = re.sub(r"\bhero(\d+)", r"hero \1", s)
+    s = s.replace("nikkor", "nikon")
+    raw = [t for t in re.split(r"[^a-z0-9.]+", s) if t]
+    stop = {"mm", "lens", "black", "silver", "ii", "iii"}
+    out = [t for t in raw if t not in stop]
+    return out or raw
 
 
 def _default_db_dir() -> Path:

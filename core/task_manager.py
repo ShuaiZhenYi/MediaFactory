@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Collection, Dict, List, Optional, Set, Union
 
-from .atomic_io import normalize_path_key
+from .atomic_io import (
+    claim_unique_output_path,
+    normalize_path_key,
+    release_output_path,
+    reserve_output_path,
+)
 from .enhance_ops import EnhanceParams, process_image_enhance, process_video_enhance
 from .hardware import HardwareSettings, detect_hardware
 from .image_ops import ImageProcessOptions, process_image_file
@@ -44,6 +49,7 @@ class MediaTask:
     error_message: str = ""
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     submitted: bool = field(default=False, repr=False)
+    generation: int = field(default=0, repr=False)
 
 
 @dataclass
@@ -66,26 +72,14 @@ def build_unique_output_path(
     suffix: str = "",
     reserved_paths: Optional[Collection[str]] = None,
 ) -> str:
-    """生成不覆盖已有文件、也不与已排队路径冲突的独占安全输出路径。"""
-    p = Path(input_path)
-    out_folder = Path(output_dir) if output_dir else p.parent / "MediaFactory_Output"
-    out_folder.mkdir(parents=True, exist_ok=True)
-
-    reserved_keys: Set[str] = {normalize_path_key(r) for r in reserved_paths} if reserved_paths else set()
-    src_key = normalize_path_key(p)
-
-    ext = target_ext if target_ext.startswith(".") else f".{target_ext}"
-    stem = f"{p.stem}{suffix}"
-    candidate = out_folder / f"{stem}{ext}"
-    idx = 1
-    while (
-        candidate.exists()
-        or normalize_path_key(candidate) == src_key
-        or normalize_path_key(candidate) in reserved_keys
-    ):
-        candidate = out_folder / f"{stem}_{idx}{ext}"
-        idx += 1
-    return str(candidate)
+    """生成不覆盖已有文件、也不与进程内其它排队/任务链路径冲突的独占安全输出路径并占坑。"""
+    return claim_unique_output_path(
+        input_path=input_path,
+        output_dir=output_dir,
+        target_ext=target_ext,
+        suffix=suffix,
+        reserved_paths=reserved_paths,
+    )
 
 
 class TaskManager:
@@ -103,6 +97,7 @@ class TaskManager:
         self._task_map: Dict[str, MediaTask] = {}
         self._task_futures: Dict[str, Future] = {}
         self._active_batches: Dict[str, _ExecutionBatch] = {}
+        self._probe_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mf-probe")
         self._lock = threading.Lock()
         self._running = False
         self.on_task_updated: Optional[TaskUpdateCallback] = None
@@ -178,7 +173,7 @@ class TaskManager:
                 except Exception:
                     pass
 
-            threading.Thread(target=_bg_probe, daemon=True).start()
+            self._probe_pool.submit(_bg_probe)
         return task
 
     def _cancel_task_if_pending_locked(self, task: MediaTask) -> bool:
@@ -204,6 +199,7 @@ class TaskManager:
                 return False
             self._tasks = [t for t in self._tasks if t.task_id != task_id]
             self._task_map.pop(task_id, None)
+            release_output_path(task.output_path)
             return True
 
     def clear_finished_or_all(self, only_finished: bool = False) -> None:
@@ -217,6 +213,8 @@ class TaskManager:
                 else:
                     if not self._cancel_task_if_pending_locked(t):
                         kept.append(t)
+                    else:
+                        release_output_path(t.output_path)
             self._tasks = kept
             self._task_map = {t.task_id: t for t in kept}
 
@@ -251,14 +249,17 @@ class TaskManager:
             self._running = True
 
             for task in pending:
-                task.cancel_event.clear()
+                task.generation += 1
+                gen = task.generation
+                run_cancel = threading.Event()
+                task.cancel_event = run_cancel
                 task.submitted = True
                 task.status = "等待中"
                 task.progress = 0.0
                 task.error_message = ""
                 task.status_detail = "排队等待硬件资源..."
                 pool = img_pool if task.media_type == "image" else vid_pool
-                fut = pool.submit(self._run_single_task, task)
+                fut = pool.submit(self._run_single_task, task, gen, run_cancel)
                 batch.futures.append(fut)
                 self._task_futures[task.task_id] = fut
                 to_notify.append(task)
@@ -279,7 +280,11 @@ class TaskManager:
                     if fut is not None and not fut.done() and fut.cancel():
                         t.submitted = False
                         self._task_futures.pop(t.task_id, None)
-                    if t.status == "等待中":
+                        if t.status in ("等待中", "处理中"):
+                            t.status = "已取消"
+                            t.status_detail = "已取消"
+                            to_notify.append(t)
+                    elif fut is None and t.status == "等待中":
                         t.status = "已取消"
                         t.status_detail = "已取消"
                         t.submitted = False
@@ -287,29 +292,39 @@ class TaskManager:
         for t in to_notify:
             self._notify(t)
 
-    def _run_single_task(self, task: MediaTask) -> None:
+    def _run_single_task(
+        self,
+        task: MediaTask,
+        gen: int,
+        run_cancel: threading.Event,
+    ) -> None:
+        notify_early: Optional[MediaTask] = None
         with self._lock:
-            if task.task_id not in self._task_map or task.cancel_event.is_set():
-                task.submitted = False
-                if task.task_id in self._task_map:
-                    task.status = "已取消"
-                    task.status_detail = "已取消"
-                    should_notify = True
-                else:
-                    should_notify = False
-                self._task_futures.pop(task.task_id, None)
-                if should_notify:
-                    self._notify(task)
-                return
-
-            task.status = "处理中"
-            task.progress = 1.0
-            task.status_detail = "初始化处理引擎..."
+            if task.generation != gen or task.task_id not in self._task_map or run_cancel.is_set():
+                if task.generation == gen:
+                    task.submitted = False
+                    self._task_futures.pop(task.task_id, None)
+                    if task.task_id in self._task_map:
+                        task.status = "已取消"
+                        task.status_detail = "已取消"
+                        notify_early = task
+                return_early = True
+            else:
+                task.status = "处理中"
+                task.progress = 1.0
+                task.status_detail = "初始化处理引擎..."
+                return_early = False
+        if return_early:
+            if notify_early is not None:
+                self._notify(notify_early)
+            return
         self._notify(task)
 
         t0 = time.perf_counter()
 
         def _on_progress(pct: float, detail: str) -> None:
+            if task.generation != gen:
+                return
             task.progress = pct
             task.status_detail = detail
             self._notify(task)
@@ -322,7 +337,7 @@ class TaskManager:
                     task.options,
                     self.hw_settings,
                     progress_cb=_on_progress,
-                    cancel_event=task.cancel_event,
+                    cancel_event=run_cancel,
                 )
             elif isinstance(task.options, TrackCropParams):
                 if task.media_type == "image":
@@ -332,7 +347,7 @@ class TaskManager:
                         task.options,
                         self.hw_settings,
                         progress_cb=_on_progress,
-                        cancel_event=task.cancel_event,
+                        cancel_event=run_cancel,
                     )
                 else:
                     engine = process_video_track_crop(
@@ -341,7 +356,7 @@ class TaskManager:
                         task.options,
                         self.hw_settings,
                         progress_cb=_on_progress,
-                        cancel_event=task.cancel_event,
+                        cancel_event=run_cancel,
                     )
             elif isinstance(task.options, EnhanceParams):
                 if task.media_type == "image":
@@ -351,7 +366,7 @@ class TaskManager:
                         task.options,
                         self.hw_settings,
                         progress_cb=_on_progress,
-                        cancel_event=task.cancel_event,
+                        cancel_event=run_cancel,
                     )
                 else:
                     engine = process_video_enhance(
@@ -360,7 +375,7 @@ class TaskManager:
                         task.options,
                         self.hw_settings,
                         progress_cb=_on_progress,
-                        cancel_event=task.cancel_event,
+                        cancel_event=run_cancel,
                     )
             else:
                 engine = process_video_file(
@@ -369,33 +384,46 @@ class TaskManager:
                     task.options,
                     self.hw_settings,
                     progress_cb=_on_progress,
-                    cancel_event=task.cancel_event,
+                    cancel_event=run_cancel,
                 )
+            should_notify = False
             with self._lock:
-                task.elapsed_sec = time.perf_counter() - t0
-                task.engine_used = engine
-                task.progress = 100.0
-                task.status = "已完成"
-                task.submitted = False
-                self._task_futures.pop(task.task_id, None)
-            self._notify(task)
+                if task.generation == gen:
+                    task.elapsed_sec = time.perf_counter() - t0
+                    task.engine_used = engine
+                    task.progress = 100.0
+                    task.status = "已完成"
+                    task.submitted = False
+                    self._task_futures.pop(task.task_id, None)
+                    should_notify = True
+            if should_notify:
+                release_output_path(task.output_path)
+                self._notify(task)
         except InterruptedError:
+            should_notify = False
             with self._lock:
-                task.elapsed_sec = time.perf_counter() - t0
-                task.status = "已取消"
-                task.status_detail = "用户已中止"
-                task.submitted = False
-                self._task_futures.pop(task.task_id, None)
-            self._notify(task)
+                if task.generation == gen:
+                    task.elapsed_sec = time.perf_counter() - t0
+                    task.status = "已取消"
+                    task.status_detail = "用户已中止"
+                    task.submitted = False
+                    self._task_futures.pop(task.task_id, None)
+                    should_notify = True
+            if should_notify:
+                self._notify(task)
         except Exception as exc:
+            should_notify = False
             with self._lock:
-                task.elapsed_sec = time.perf_counter() - t0
-                task.status = "失败"
-                task.error_message = str(exc)
-                task.status_detail = f"错误: {str(exc).splitlines()[0][:65]}"
-                task.submitted = False
-                self._task_futures.pop(task.task_id, None)
-            self._notify(task)
+                if task.generation == gen:
+                    task.elapsed_sec = time.perf_counter() - t0
+                    task.status = "失败"
+                    task.error_message = str(exc)
+                    task.status_detail = f"错误: {str(exc).splitlines()[0][:65]}"
+                    task.submitted = False
+                    self._task_futures.pop(task.task_id, None)
+                    should_notify = True
+            if should_notify:
+                self._notify(task)
 
     def _watch_completion(self, batch: _ExecutionBatch) -> None:
         for fut in batch.futures:

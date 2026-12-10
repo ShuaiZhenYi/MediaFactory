@@ -124,6 +124,10 @@ class DistortionDiagnosis:
     reason: str = ""
     exif_summary: str = ""
     detected_curves: List[np.ndarray] = field(default_factory=list)
+    curve_inlier_mask: List[bool] = field(default_factory=list)
+    straight_anchor_count: int = 0
+    inlier_count: int = 0
+    quadrant_coverage: int = 0
 
 
 @dataclass
@@ -169,6 +173,9 @@ def _get_face_cascade():
     global _FACE_CASCADE
     if _FACE_CASCADE is not None:
         return _FACE_CASCADE
+    if not (hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data")):
+        _FACE_CASCADE = None
+        return None
     try:
         xml = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         cas = cv2.CascadeClassifier(xml)
@@ -285,13 +292,149 @@ def _split_contour_at_corners(pts: np.ndarray, step: int = 5, angle_thresh_deg: 
     return segments
 
 
+_MODERN_PHONE_TOKENS = (
+    "iphone", "apple", "pixel", "samsung", "galaxy", "xiaomi", "redmi",
+    "huawei", "honor", "oppo", "vivo", "oneplus", "realme", "iqoo",
+)
+
+
+def _is_modern_precorrected_device(exif: Optional[ExifLensInfo]) -> bool:
+    """识别自带机内电子防畸变矫正的现代智能手机直出（除非标注 fisheye/外接镜头，否则默认保守防误弯）。"""
+    if exif is None:
+        return False
+    txt = f"{exif.camera_make} {exif.camera_model} {exif.lens_model}".lower()
+    if any(tok in txt for tok in ("fisheye", "鱼眼", "gopro", "action", "insta360", "moment", "ulanzi", "sirui")):
+        return False
+    return any(tok in txt for tok in _MODERN_PHONE_TOKENS)
+
+
+def _merge_lsd_collinear_arcs(lines: Optional[np.ndarray], max_side: float) -> List[np.ndarray]:
+    """将 LSD 检出的同方向相邻短线段按切线连贯性拼成光滑候选弧，避免弯曲长边被打碎漏检。"""
+    if lines is None or len(lines) == 0:
+        return []
+    segs: List[Tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+    for item in lines.reshape(-1, 4):
+        p0 = np.array([float(item[0]), float(item[1])], dtype=np.float64)
+        p1 = np.array([float(item[2]), float(item[3])], dtype=np.float64)
+        vec = p1 - p0
+        length = float(np.linalg.norm(vec))
+        if length < max(14.0, max_side * 0.018):
+            continue
+        # 统一局部从左到右（近竖直则从上到下）排序，便于前后拼接
+        if abs(vec[0]) >= abs(vec[1]):
+            if p0[0] > p1[0]:
+                p0, p1 = p1, p0
+        elif p0[1] > p1[1]:
+            p0, p1 = p1, p0
+        v_u = (p1 - p0) / length
+        segs.append((p0, p1, v_u, length))
+
+    if not segs:
+        return []
+
+    n = len(segs)
+    used = [False] * n
+    max_gap = max(12.0, max_side * 0.018)
+    cos_16 = math.cos(math.radians(16.0))
+    merged: List[np.ndarray] = []
+
+    # 优先从最长线段起步向两端生长光滑弧段
+    order = sorted(range(n), key=lambda k: segs[k][3], reverse=True)
+    for start_i in order:
+        if used[start_i]:
+            continue
+        used[start_i] = True
+        p0, p1, u0, _ = segs[start_i]
+        pts: List[np.ndarray] = [p0, p1]
+        cur_end = p1
+        cur_dir = u0
+        cur_start = p0
+        cur_back_dir = u0
+
+        # 向右/下延伸
+        for _ in range(16):
+            best_j = -1
+            best_score = 1e9
+            for j in range(n):
+                if used[j]:
+                    continue
+                jp0, jp1, ju, _ = segs[j]
+                if float(np.dot(cur_dir, ju)) < cos_16:
+                    continue
+                gap_vec = jp0 - cur_end
+                gap = float(np.linalg.norm(gap_vec))
+                if gap > max_gap:
+                    continue
+                # 横向偏移不得过大（排除平行邻线误拼）
+                lat = abs(gap_vec[0] * (-cur_dir[1]) + gap_vec[1] * cur_dir[0])
+                if lat > max(5.0, max_side * 0.008):
+                    continue
+                sc = gap + lat * 2.0
+                if sc < best_score:
+                    best_score = sc
+                    best_j = j
+            if best_j < 0:
+                break
+            used[best_j] = True
+            jp0, jp1, ju, _ = segs[best_j]
+            pts.append(jp1)
+            cur_end = jp1
+            cur_dir = ju
+
+        # 向左/上回溯延伸
+        for _ in range(16):
+            best_j = -1
+            best_score = 1e9
+            for j in range(n):
+                if used[j]:
+                    continue
+                jp0, jp1, ju, _ = segs[j]
+                if float(np.dot(cur_back_dir, ju)) < cos_16:
+                    continue
+                gap_vec = cur_start - jp1
+                gap = float(np.linalg.norm(gap_vec))
+                if gap > max_gap:
+                    continue
+                lat = abs(gap_vec[0] * (-cur_back_dir[1]) + gap_vec[1] * cur_back_dir[0])
+                if lat > max(5.0, max_side * 0.008):
+                    continue
+                sc = gap + lat * 2.0
+                if sc < best_score:
+                    best_score = sc
+                    best_j = j
+            if best_j < 0:
+                break
+            used[best_j] = True
+            jp0, jp1, ju, _ = segs[best_j]
+            pts.insert(0, jp0)
+            cur_start = jp0
+            cur_back_dir = ju
+
+        poly = np.asarray(pts, dtype=np.float64)
+        # 沿着拼接折线均匀重采样成稠密点列，供后续统一曲率与梯度检验
+        cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(poly, axis=0), axis=1))])
+        total_l = float(cum[-1])
+        if total_l >= max(36.0, max_side * 0.06):
+            ts = np.linspace(0.0, total_l, 25)
+            rx = np.interp(ts, cum, poly[:, 0])
+            ry = np.interp(ts, cum, poly[:, 1])
+            merged.append(np.stack([rx, ry], axis=1))
+    return merged
+
+
 def _extract_candidate_curves(
     img_bgr: np.ndarray,
     work_max_side: int = 1080,
     keep_center_lines: bool = False,
     ai_conf_map: Optional[np.ndarray] = None,
+    lat_conf_map: Optional[np.ndarray] = None,
+    up_field_map: Optional[np.ndarray] = None,
+    mask_portraits: bool = True,
 ) -> Tuple[List[np.ndarray], List[float], float, Tuple[int, int]]:
-    """提取高置信度几何边缘弧段；若提供 GeoCalib AI 结构置信图，则自动过滤弯曲电线/人物/树叶干扰！"""
+    """提取高置信度物理几何直线/光滑圆弧：融合 LSD 共弧拼接 + Canny-L2 轮廓 + 5 道严格几何/梯度/语义过滤。
+
+    彻底拦截树枝、人物肩领、电线、阴影、S形波浪线及孤立弯曲噪点进入拟合。
+    """
     h, w = img_bgr.shape[:2]
     scale = min(1.0, float(work_max_side) / float(max(h, w)))
     small = cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else img_bgr
@@ -299,16 +442,46 @@ def _extract_candidate_curves(
     max_side = float(max(sh, sw))
     cx, cy = sw * 0.5, sh * 0.5
 
-    conf_resized = None
+    # 1. GeoCalib 语义双场结构掩码（竖直 + 水平结构，仅当画面存在清晰建筑置信区时严格过滤非建筑区）
+    struct_conf: Optional[np.ndarray] = None
+    has_strong_struct_region = False
     if ai_conf_map is not None and ai_conf_map.size > 0:
-        conf_resized = cv2.resize(ai_conf_map.astype(np.float32), (sw, sh), interpolation=cv2.INTER_LINEAR)
-        # 温和膨胀 7px 让墙角/门框两侧 2~3px 内的 Canny 边缘都能命中高置信区
-        conf_resized = cv2.dilate(conf_resized, np.ones((7, 7), np.uint8), iterations=1)
+        up_r = cv2.resize(ai_conf_map.astype(np.float32), (sw, sh), interpolation=cv2.INTER_LINEAR)
+        if lat_conf_map is not None and lat_conf_map.size > 0:
+            lat_r = cv2.resize(lat_conf_map.astype(np.float32), (sw, sh), interpolation=cv2.INTER_LINEAR)
+            struct_conf = np.maximum(up_r, lat_r * 0.88)
+        else:
+            struct_conf = up_r
+        struct_conf = cv2.dilate(struct_conf, np.ones((7, 7), np.uint8), iterations=1)
+        has_strong_struct_region = float(np.percentile(struct_conf, 90)) > 0.35
+
+    up_field_resized: Optional[np.ndarray] = None
+    if up_field_map is not None and up_field_map.ndim == 3 and up_field_map.shape[0] == 2:
+        ux_r = cv2.resize(up_field_map[0].astype(np.float32), (sw, sh), interpolation=cv2.INTER_LINEAR)
+        uy_r = cv2.resize(up_field_map[1].astype(np.float32), (sw, sh), interpolation=cv2.INTER_LINEAR)
+        up_field_resized = np.stack([ux_r, uy_r], axis=0)
+
+    # 2. 前景人像掩码：屏蔽人脸与下延躯干/肩膀轮廓，防止把人物衣服当建筑直边
+    portrait_boxes: List[Tuple[float, float, float, float]] = []
+    if mask_portraits:
+        try:
+            for bx, by, bw, bh in detect_edge_face_boxes(small):
+                x0 = max(0.0, bx - bw * 0.85) * sw
+                x1 = min(1.0, bx + bw * 1.85) * sw
+                y0 = max(0.0, by - bh * 0.35) * sh
+                y1 = min(1.0, by + bh * 3.80) * sh
+                portrait_boxes.append((x0, y0, x1, y1))
+        except Exception:
+            portrait_boxes = []
 
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
     gray_eq = clahe.apply(gray)
     blur = cv2.GaussianBlur(gray_eq, (5, 5), 1.0)
+
+    # 计算原图梯度用于边缘法向与极性一致性验证（严打模糊阴影与草丛树枝）
+    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
 
     med = float(np.median(blur))
     low = int(max(15, 0.52 * med))
@@ -321,55 +494,146 @@ def _extract_candidate_curves(
     edges[:, :border] = 0
     edges[:, -border:] = 0
 
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-    min_len_px = max(36.0, max_side * 0.062)
+    raw_segments: List[np.ndarray] = []
 
-    candidates: List[Tuple[float, float, np.ndarray]] = []
+    # 源 1：LSD 物理线段及其共弧延伸（渐变自然精准）
+    try:
+        lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+        lsd_lines, _, _, _ = lsd.detect(blur)
+        raw_segments.extend(_merge_lsd_collinear_arcs(lsd_lines, max_side))
+    except Exception:
+        pass
+
+    # 源 2：Canny-L2 连续轮廓（专治强鱼眼大弯曲弧，且后面经过同等严苛几何过滤）
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
     for cnt in contours:
         if len(cnt) < 28:
             continue
         pts = cnt.reshape(-1, 2).astype(np.float64)
-        for seg in _split_contour_at_corners(pts, step=5, angle_thresh_deg=24.0):
-            if len(seg) < 22:
-                continue
-            chord = float(np.linalg.norm(seg[-1] - seg[0]))
-            if chord < min_len_px:
-                continue
-            diffs = np.diff(seg, axis=0)
-            arc_len = float(np.sum(np.linalg.norm(diffs, axis=1)))
-            if arc_len > chord * 1.18:
+        for seg in _split_contour_at_corners(pts, step=5, angle_thresh_deg=22.0):
+            if len(seg) >= 22:
+                raw_segments.append(seg)
+
+    min_len_px = max(44.0, max_side * 0.068)
+    candidates: List[Tuple[float, float, np.ndarray]] = []
+
+    for seg in raw_segments:
+        chord_vec = seg[-1] - seg[0]
+        chord = float(np.linalg.norm(chord_vec))
+        if chord < min_len_px:
+            continue
+        diffs = np.diff(seg, axis=0)
+        arc_len = float(np.sum(np.linalg.norm(diffs, axis=1)))
+        if arc_len > chord * 1.15:
+            continue
+
+        line_unit = chord_vec / (chord + 1e-8)
+        normal_unit = np.array([-line_unit[1], line_unit[0]], dtype=np.float64)
+        rel_center = np.array([cx, cy]) - seg[0]
+        perp_to_center = abs(rel_center[0] * line_unit[1] - rel_center[1] * line_unit[0])
+        norm_offset = perp_to_center / (max_side * 0.5)
+        if not keep_center_lines and norm_offset < 0.12:
+            continue
+
+        idx = np.linspace(0, len(seg) - 1, 25).astype(int)
+        sampled = seg[idx]
+
+        # 检查 0：人像轮廓剔除
+        if portrait_boxes:
+            in_person = np.zeros(len(sampled), dtype=bool)
+            for x0, y0, x1, y1 in portrait_boxes:
+                in_person |= (
+                    (sampled[:, 0] >= x0) & (sampled[:, 0] <= x1)
+                    & (sampled[:, 1] >= y0) & (sampled[:, 1] <= y1)
+                )
+            if float(np.mean(in_person)) > 0.35:
                 continue
 
-            line_vec = seg[-1] - seg[0]
-            line_unit = line_vec / (chord + 1e-8)
-            rel_center = np.array([cx, cy]) - seg[0]
-            perp_to_center = abs(rel_center[0] * line_unit[1] - rel_center[1] * line_unit[0])
-            norm_offset = perp_to_center / (max_side * 0.5)
-            if not keep_center_lines and norm_offset < 0.12:
+        # 检查 1：弦坐标单调推进，淘汰打卷/回折/U型闭合残片
+        rel_pts = sampled - sampled[0]
+        t_param = (rel_pts @ chord_vec) / max(chord * chord, 1e-8)
+        if float(np.min(np.diff(t_param))) < -0.08:
+            continue
+
+        # 检查 2：单调凸性检验 —— S形/波浪线同时向两侧凸起必死
+        sd = rel_pts @ normal_unit
+        pos_max = max(0.0, float(np.max(sd)))
+        neg_max = max(0.0, float(-np.min(sd)))
+        max_sag = max(pos_max, neg_max)
+        if max_sag / chord > 0.145:
+            continue
+        if min(pos_max, neg_max) > max(1.25, 0.22 * max_sag):
+            continue
+
+        # 检查 3：光滑二次抛物线圆弧拟合检验（真实镜头径向弯曲必光滑贴合 d(t) = 4*h*t*(1-t)）
+        basis = 4.0 * np.clip(t_param, 0.0, 1.0) * (1.0 - np.clip(t_param, 0.0, 1.0))
+        denom_b = float(np.dot(basis, basis))
+        if denom_b < 1e-6:
+            continue
+        h_fit = float(np.dot(sd, basis) / denom_b)
+        pred_sd = h_fit * basis
+        fit_rms = float(np.sqrt(np.mean((sd - pred_sd) ** 2)))
+        if fit_rms > max(1.30, 0.0046 * chord):
+            continue
+        if max_sag >= 2.2:
+            ss_tot = float(np.sum((sd - np.mean(sd)) ** 2))
+            ss_res = float(np.sum((sd - pred_sd) ** 2))
+            r2 = 1.0 - ss_res / max(ss_tot, 1e-6)
+            t_peak = float(t_param[int(np.argmax(np.abs(sd)))])
+            if r2 < 0.72 or t_peak < 0.16 or t_peak > 0.84:
                 continue
 
-            idx = np.linspace(0, len(seg) - 1, 25).astype(int)
-            sampled = seg[idx]
+        # 检查 4：梯度法向与极性一致性（淘汰锯齿杂草/虚假阴影轮廓）
+        sx_i = np.clip(np.round(sampled[:, 0]).astype(int), 0, sw - 1)
+        sy_i = np.clip(np.round(sampled[:, 1]).astype(int), 0, sh - 1)
+        # 在局部中心采样梯度（边缘左右 1px 容错取最大值处梯度）
+        g_dots = np.empty(len(sampled), dtype=np.float64)
+        g_mags = np.empty(len(sampled), dtype=np.float64)
+        tangents = np.gradient(sampled, axis=0)
+        t_norms = np.linalg.norm(tangents, axis=1) + 1e-6
+        loc_nx = -tangents[:, 1] / t_norms
+        loc_ny = tangents[:, 0] / t_norms
+        for k in range(len(sampled)):
+            px_k = int(sx_i[k])
+            py_k = int(sy_i[k])
+            # 3x3 小邻域里找最大梯度，避免亚像素边缘偏 0.5px 采样踩空
+            x_a, x_b = max(0, px_k - 1), min(sw, px_k + 2)
+            y_a, y_b = max(0, py_k - 1), min(sh, py_k + 2)
+            sub_gx = gx[y_a:y_b, x_a:x_b]
+            sub_gy = gy[y_a:y_b, x_a:x_b]
+            sub_m2 = sub_gx * sub_gx + sub_gy * sub_gy
+            flat_idx = int(np.argmax(sub_m2))
+            mgx = float(sub_gx.reshape(-1)[flat_idx])
+            mgy = float(sub_gy.reshape(-1)[flat_idx])
+            mag = math.hypot(mgx, mgy)
+            g_mags[k] = mag
+            g_dots[k] = (mgx * float(loc_nx[k]) + mgy * float(loc_ny[k])) / max(mag, 1e-6)
 
-            rel_pts = sampled - sampled[0]
-            proj = np.outer(rel_pts @ line_unit, line_unit)
-            perp_vecs = rel_pts - proj
-            max_sag = float(np.max(np.linalg.norm(perp_vecs, axis=1)))
-            if max_sag / chord > 0.16:
+        if float(np.median(g_mags)) < 8.0 or float(np.median(np.abs(g_dots))) < 0.62:
+            continue
+        if abs(float(np.mean(np.sign(g_dots)))) < 0.42:
+            continue
+
+        # 检查 5：GeoCalib 双场结构权重 + 竖直重力场方向校验
+        ai_w = 1.0
+        if struct_conf is not None:
+            mean_c = float(np.mean(struct_conf[sy_i, sx_i]))
+            if has_strong_struct_region and mean_c < 0.18:
                 continue
+            ai_w = 0.25 + 1.60 * mean_c
 
-            # 利用 GeoCalib 语义结构置信图屏蔽电线、人体衣服等非结构弯曲干扰
-            ai_w = 1.0
-            if conf_resized is not None:
-                sx_i = np.clip(np.round(sampled[:, 0]).astype(int), 0, sw - 1)
-                sy_i = np.clip(np.round(sampled[:, 1]).astype(int), 0, sh - 1)
-                c_vals = conf_resized[sy_i, sx_i]
-                mean_c = float(np.mean(c_vals))
-                # 近竖直线的电线/人物在 up_conf 里几乎为 0，直接降权
-                ai_w = 0.18 + 1.65 * mean_c
+        if up_field_resized is not None:
+            # 对近竖直线（|dx| < 0.42*|dy|）校验局部切线是否贴合 GeoCalib 重力方向
+            is_vert = abs(line_unit[1]) > 0.88
+            if is_vert:
+                uf_x = up_field_resized[0, sy_i, sx_i]
+                uf_y = up_field_resized[1, sy_i, sx_i]
+                align_v = float(np.median(np.abs(float(line_unit[0]) * uf_x + float(line_unit[1]) * uf_y)))
+                if align_v < 0.72:
+                    ai_w *= 0.35
 
-            priority = (chord / max_side) * (0.5 if keep_center_lines else (0.25 + norm_offset * norm_offset * 1.8)) * ai_w
-            candidates.append((priority, ai_w, sampled))
+        priority = (chord / max_side) * (0.55 if keep_center_lines else (0.28 + norm_offset * norm_offset * 1.8)) * ai_w
+        candidates.append((priority, ai_w, sampled))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     selected: List[np.ndarray] = []
@@ -411,6 +675,105 @@ def _undistort_normalized_points(
         r_u = np.clip(r_u - step, 0.0, 4.5)
     ratio = np.where(r_d > 1e-9, r_u / np.maximum(r_d, 1e-9), 1.0)
     return xn * ratio, yn * ratio
+
+
+def _curve_rel_bends_at(
+    curves_norm: np.ndarray,
+    k1: float,
+    k2: float = 0.0,
+    k3: float = 0.0,
+) -> Optional[np.ndarray]:
+    """返回每条候选曲线在给定 (k1, k2, k3) 矫正后的相对弯曲度 (rms / chord_length)；非法单调导数返回 None。"""
+    r_test = np.array([0.30, 0.50, 0.68, 0.84, 0.95])
+    r2_t = r_test * r_test
+    deriv = 1.0 + 3.0 * k1 * r2_t + 5.0 * k2 * (r2_t ** 2) + 7.0 * k3 * (r2_t ** 3)
+    if np.any(deriv <= 0.10):
+        return None
+
+    ux, uy = _undistort_normalized_points(curves_norm[:, :, 0], curves_norm[:, :, 1], k1, k2, k3)
+    mx = ux.mean(axis=1, keepdims=True)
+    my = uy.mean(axis=1, keepdims=True)
+    dx = ux - mx
+    dy = uy - my
+
+    cxx = np.mean(dx * dx, axis=1)
+    cyy = np.mean(dy * dy, axis=1)
+    cxy = np.mean(dx * dy, axis=1)
+
+    tr = cxx + cyy
+    disc = np.sqrt(np.maximum(0.0, (cxx - cyy) ** 2 + 4.0 * cxy * cxy))
+    lambda_min = np.maximum(0.0, 0.5 * (tr - disc))
+    lambda_max = np.maximum(1e-6, 0.5 * (tr + disc))
+    return np.sqrt(lambda_min / lambda_max)
+
+
+def solve_distortion_from_selected_curves(
+    img_shape: Tuple[int, int],
+    curves_px: Sequence[np.ndarray],
+    active_mask: Sequence[bool],
+    cx_norm: float = 0.5,
+    cy_norm: float = 0.5,
+    focal_scale: float = 1.0,
+) -> Tuple[float, float, float, float, int]:
+    """根据用户交互勾选启用的参考线子集，亚像素级重算最优 (k1, k2, k3) 与直线度提升率。"""
+    active = [
+        np.asarray(c, dtype=np.float64)
+        for c, flag in zip(curves_px, active_mask)
+        if flag and len(c) >= 6
+    ]
+    if not active:
+        return 0.0, 0.0, 0.0, 0.0, 0
+
+    h, w = img_shape[:2]
+    f_eval = float(max(w, h)) * max(0.28, min(4.0, float(focal_scale)))
+    cx_px, cy_px = w * float(cx_norm), h * float(cy_norm)
+
+    # 重采样到统一长度便于向量化运算
+    std_curves: List[np.ndarray] = []
+    for arr in active:
+        idx = np.linspace(0, len(arr) - 1, 25).astype(int)
+        std_curves.append(arr[idx])
+    curves_arr = np.stack(std_curves, axis=0)
+    curves_norm = np.empty_like(curves_arr)
+    curves_norm[:, :, 0] = (curves_arr[:, :, 0] - cx_px) / f_eval
+    curves_norm[:, :, 1] = (curves_arr[:, :, 1] - cy_px) / f_eval
+
+    chords = np.linalg.norm(curves_norm[:, -1, :] - curves_norm[:, 0, :], axis=1)
+    radii = np.mean(np.sqrt(curves_norm[:, :, 0] ** 2 + curves_norm[:, :, 1] ** 2), axis=1)
+    weights = np.maximum(1e-4, chords * (0.20 + radii * radii * 2.2))
+
+    loss0 = _curves_straightness_loss(curves_norm, weights, 0.0, 0.0, 0.0, robust_trim=False)
+    best_loss, best_k1, best_k2, best_k3 = loss0, 0.0, 0.0, 0.0
+
+    for k1 in np.linspace(-0.62, 0.34, 49):
+        k2_g = max(0.0, (-k1 - 0.16) * 0.25) if k1 < -0.16 else 0.0
+        lv = _curves_straightness_loss(curves_norm, weights, float(k1), float(k2_g), 0.0, robust_trim=False)
+        if lv < best_loss:
+            best_loss, best_k1, best_k2 = lv, float(k1), float(k2_g)
+
+    for s1, s2, s3 in ((0.015, 0.02, 0.01), (0.005, 0.008, 0.004), (0.002, 0.003, 0.002)):
+        improved = True
+        while improved:
+            improved = False
+            for ck1 in (best_k1 - s1, best_k1, best_k1 + s1):
+                if ck1 < -0.68 or ck1 > 0.38:
+                    continue
+                for ck2 in (best_k2 - s2, best_k2, best_k2 + s2):
+                    if ck2 < -0.18 or ck2 > 0.42:
+                        continue
+                    k3_cands = (best_k3 - s3, best_k3, best_k3 + s3) if (len(active) >= 3 and abs(best_k1) > 0.12) else (0.0,)
+                    for ck3 in k3_cands:
+                        if ck3 < -0.12 or ck3 > 0.12:
+                            continue
+                        lv = _curves_straightness_loss(curves_norm, weights, ck1, ck2, ck3, robust_trim=False)
+                        if lv < best_loss - 1e-7:
+                            best_loss, best_k1, best_k2, best_k3 = lv, ck1, ck2, ck3
+                            improved = True
+
+    imp = max(0.0, (loss0 - best_loss) / max(loss0, 1e-6))
+    if abs(best_k1) < 0.02 or imp < 0.06:
+        return 0.0, 0.0, 0.0, 0.0, len(active)
+    return round(best_k1, 4), round(best_k2, 4), round(best_k3, 4), round(imp, 3), len(active)
 
 
 def _curves_straightness_loss(
@@ -814,19 +1177,11 @@ def auto_estimate_distortion(
     eff_equiv35 = round(36.0 * eff_fscale, 1)
     eff_hfov = round(math.degrees(2.0 * math.atan(w0 / (2.0 * max(w0, h0) * eff_fscale))), 1)
 
-    # 严保直线原则：默认不自动开启会弯曲水平横线的全局 Panini (dxo_adaptive)！
-    # 仅在检测到靠边人脸且为广角视角时，自动启用「纯局部护脸」(portrait_mesh，背景 100% 保持直线不弯曲)
+    # 默认完全保直线（rectilinear）且不自动激活会拉伸边缘人物的形变模式；
+    # 用户需要时可主动选择「球极保角」或「局部护脸」来消除广角边缘拉伸
     face_boxes = detect_edge_face_boxes(img_bgr)
-    has_edge_face = any(
-        math.hypot(0.5 * (b[0] + b[2]) - 0.5, 0.5 * (b[1] + b[3]) - 0.5) >= 0.16
-        for b in face_boxes
-    )
-    if has_edge_face and (eff_equiv35 <= 26.0 or eff_hfov >= 68.0 or is_ultrawide_exif):
-        rec_vol = 0.45
-        rec_vol_mode = "portrait_mesh"
-    else:
-        rec_vol = 0.0
-        rec_vol_mode = "rectilinear"
+    rec_vol = 0.0
+    rec_vol_mode = "rectilinear"
 
     # 若命中 Lensfun 实验室实测库：物理级实测曲线（计入机身裁切系数换算）+ GeoCalib AI 移轴扶正！
     if lf_profile is not None and not cropped_mode:
@@ -868,10 +1223,17 @@ def auto_estimate_distortion(
             ),
         )
 
-    # 引擎 3：在 GeoCalib AI 语义结构权重掩码 + 真实焦距上执行亚像素全阶 Plumb-Line（兼作「直线守门员」）
+    # 引擎 3：在 GeoCalib AI 双场语义权重掩码 + 重力方向场 + 人像剔除 上执行 LSD/Canny 候选弧提取
     ai_mask = geo.up_conf_map if (geo.available and not cropped_mode) else None
+    lat_mask = geo.lat_conf_map if (geo.available and not cropped_mode) else None
+    up_fld = geo.up_field_map if (geo.available and not cropped_mode) else None
     curves, ai_weights, scale, (sw, sh) = _extract_candidate_curves(
-        img_bgr, keep_center_lines=cropped_mode, ai_conf_map=ai_mask
+        img_bgr,
+        keep_center_lines=cropped_mode,
+        ai_conf_map=ai_mask,
+        lat_conf_map=lat_mask,
+        up_field_map=up_fld,
+        mask_portraits=True,
     )
 
     # 融合 GeoCalib AI 与 LSD 建筑竖线，得到无需知道相机参数也精准的 3D 移轴扶正角
@@ -950,6 +1312,21 @@ def auto_estimate_distortion(
     best_k1, best_k2, best_k3 = 0.0, 0.0, 0.0
     best_loss = loss_zero
 
+    n_curves = len(curves)
+    inlier_mask = np.ones(n_curves, dtype=bool)
+    is_straight_anchor = np.zeros(n_curves, dtype=bool)
+    straight_veto = False
+    quad_coverage = 0
+
+    chords_px = np.linalg.norm(curves_arr[:, -1, :] - curves_arr[:, 0, :], axis=1)
+    # 估算每条弧的最大弦偏像素
+    max_sags_px = np.zeros(n_curves, dtype=np.float64)
+    for ci, carr in enumerate(curves_arr):
+        cv_i = carr[-1] - carr[0]
+        c_len = max(float(np.linalg.norm(cv_i)), 1e-6)
+        nu_i = np.array([-cv_i[1], cv_i[0]]) / c_len
+        max_sags_px[ci] = float(np.max(np.abs((carr - carr[0]) @ nu_i)))
+
     if cropped_mode:
         user_guided = abs(init_cx - 0.5) > 0.05 or abs(init_cy - 0.5) > 0.05
         if user_guided:
@@ -1002,6 +1379,21 @@ def auto_estimate_distortion(
                         if lv < best_loss - 1e-7:
                             best_loss, best_k1, best_k2 = lv, nk1, nk2
                             improved = True
+
+        cn_crop = np.empty_like(curves_arr)
+        cn_crop[:, :, 0] = (curves_arr[:, :, 0] - sw * best_cx) / f_eval
+        cn_crop[:, :, 1] = (curves_arr[:, :, 1] - sh * best_cy) / f_eval
+        b0 = _curve_rel_bends_at(cn_crop, 0.0, 0.0, 0.0)
+        b_res = _curve_rel_bends_at(cn_crop, best_k1, best_k2, best_k3)
+        if b0 is not None and b_res is not None:
+            is_straight_anchor = (b0 <= 0.0028) & (max_sags_px <= 1.35)
+            tol_vec = np.maximum(0.0048, 0.85 / np.maximum(chords_px, 40.0))
+            inlier_mask = b_res <= tol_vec
+            if np.any(is_straight_anchor):
+                s_before = float(np.mean(b0[is_straight_anchor]))
+                s_after = float(np.mean(b_res[is_straight_anchor]))
+                if s_after > 0.0052 or (s_after > s_before * 2.1 and s_after > 0.0040):
+                    straight_veto = True
     else:
         cx_px, cy_px = sw * best_cx, sh * best_cy
         curves_norm = np.empty_like(curves_arr)
@@ -1009,95 +1401,214 @@ def auto_estimate_distortion(
         curves_norm[:, :, 1] = (curves_arr[:, :, 1] - cy_px) / f_eval
         chords = np.linalg.norm(curves_norm[:, -1, :] - curves_norm[:, 0, :], axis=1)
         radii = np.mean(np.sqrt(curves_norm[:, :, 0] ** 2 + curves_norm[:, :, 1] ** 2), axis=1)
-        weights = chords * (0.15 + radii * radii * 2.5) * ai_w_arr
+        weights = chords * (0.18 + radii * radii * 2.5) * ai_w_arr
 
-        for k1 in np.linspace(-0.62, 0.34, 49):
-            k2_guess = max(0.0, (-k1 - 0.16) * 0.25) if k1 < -0.16 else 0.0
-            lv = _curves_straightness_loss(curves_norm, weights, float(k1), float(k2_guess), 0.0)
-            if lv < best_loss:
-                best_loss, best_k1, best_k2 = lv, float(k1), float(k2_guess)
+        # Step 1: 逐线计算在零畸变下的基础弯度，识别「原生笔直基准线」
+        bends_zero = _curve_rel_bends_at(curves_norm, 0.0, 0.0, 0.0)
+        assert bends_zero is not None
+        is_straight_anchor = (bends_zero <= 0.0028) & (max_sags_px <= 1.35)
+        tol_vec = np.maximum(0.0048, 0.85 / np.maximum(chords_px, 40.0))
 
-        for step_k1, step_k2, step_k3 in ((0.015, 0.02, 0.01), (0.005, 0.008, 0.004), (0.002, 0.003, 0.002)):
-            improved = True
-            while improved:
-                improved = False
-                for ck1 in (best_k1 - step_k1, best_k1, best_k1 + step_k1):
-                    if ck1 < -0.68 or ck1 > 0.38:
-                        continue
-                    for ck2 in (best_k2 - step_k2, best_k2, best_k2 + step_k2):
-                        if ck2 < -0.18 or ck2 > 0.42:
+        # Step 2: 逐条独立求最优 k1_i，彻底踢掉本身怎么都拉不直的随机弯曲线（如椭圆物体、不规则杂影）
+        k1_grid = np.linspace(-0.62, 0.34, 49)
+        grid_bends: List[np.ndarray] = []
+        for kg in k1_grid:
+            k2_g = max(0.0, (-float(kg) - 0.16) * 0.25) if kg < -0.16 else 0.0
+            bg = _curve_rel_bends_at(curves_norm, float(kg), float(k2_g), 0.0)
+            if bg is not None:
+                grid_bends.append(bg)
+            else:
+                grid_bends.append(np.full(n_curves, 1.0, dtype=np.float64))
+        grid_mat = np.stack(grid_bends, axis=0)  # (G, N)
+
+        best_idx_per_curve = np.argmin(grid_mat, axis=0)
+        min_bend_per_curve = grid_mat[best_idx_per_curve, np.arange(n_curves)]
+        straightenable = min_bend_per_curve <= tol_vec * 1.15
+        # 对无法被任一单调畸变拉直的杂线直接踢出投票权
+        per_curve_k1 = np.where(is_straight_anchor, 0.0, k1_grid[best_idx_per_curve])
+
+        # Step 3: 1D RANSAC 共识投票（统计每条可拉直线的共识支撑权重，选出最强峰值）
+        cand_k1s = set([0.0])
+        for kg in k1_grid:
+            cand_k1s.add(float(kg))
+        for ci in range(n_curves):
+            if straightenable[ci]:
+                cand_k1s.add(float(per_curve_k1[ci]))
+
+        best_cons_score = -1.0
+        cons_k1 = 0.0
+        cons_k2 = 0.0
+        cons_inliers = np.zeros(n_curves, dtype=bool)
+        for ck in sorted(cand_k1s):
+            k2_g = max(0.0, (-ck - 0.16) * 0.25) if ck < -0.16 else 0.0
+            bk = _curve_rel_bends_at(curves_norm, ck, float(k2_g), 0.0)
+            if bk is None:
+                continue
+            inl = straightenable & (bk <= tol_vec)
+            if not np.any(inl):
+                continue
+            # 对弯曲线（非 k1=0 平直区）轻微奖赏清晰幅度，对零点给予稳健基线防误触
+            score = float(np.sum(weights[inl] * (1.0 - bk[inl] / (tol_vec[inl] * 1.25))))
+            # 若存在原生直基准线也被同一 ck 判定为直（无伤害），自然计入得分；若被拉弯则会因 >= tol_vec 被排除从而拉低分数
+            if score > best_cons_score:
+                best_cons_score = score
+                cons_k1 = ck
+                cons_k2 = float(k2_g)
+                cons_inliers = inl
+
+        # 同时同步更新剔除掉与共识弯曲方向相反的外点
+        bows_all = np.array([_signed_radial_bowing(c, cx_px, cy_px) for c in curves], dtype=np.float64)
+        if abs(cons_k1) >= 0.03:
+            exp_sign = 1.0 if cons_k1 < 0 else -1.0
+            for ci in range(n_curves):
+                if cons_inliers[ci] and (not is_straight_anchor[ci]) and abs(bows_all[ci]) > 0.0028:
+                    if np.sign(bows_all[ci]) != exp_sign:
+                        cons_inliers[ci] = False
+
+        inlier_mask = cons_inliers
+        fit_mask = inlier_mask if int(np.sum(inlier_mask)) >= 2 else straightenable
+
+        if int(np.sum(fit_mask)) >= 2:
+            sub_cn = curves_norm[fit_mask]
+            sub_w = weights[fit_mask]
+            loss_zero = _curves_straightness_loss(sub_cn, sub_w, 0.0, 0.0, 0.0, robust_trim=False)
+            best_k1, best_k2, best_k3 = cons_k1, cons_k2, 0.0
+            best_loss = _curves_straightness_loss(sub_cn, sub_w, best_k1, best_k2, 0.0, robust_trim=False)
+
+            for step_k1, step_k2, step_k3 in ((0.015, 0.02, 0.01), (0.005, 0.008, 0.004), (0.002, 0.003, 0.002)):
+                improved = True
+                while improved:
+                    improved = False
+                    for ck1 in (best_k1 - step_k1, best_k1, best_k1 + step_k1):
+                        if ck1 < -0.68 or ck1 > 0.38:
                             continue
-                        k3_opts = (best_k3 - step_k3, best_k3, best_k3 + step_k3) if abs(best_k1) > 0.14 else (0.0,)
-                        for ck3 in k3_opts:
-                            if ck3 < -0.12 or ck3 > 0.12:
+                        for ck2 in (best_k2 - step_k2, best_k2, best_k2 + step_k2):
+                            if ck2 < -0.18 or ck2 > 0.42:
                                 continue
-                            lv = _curves_straightness_loss(curves_norm, weights, ck1, ck2, ck3)
-                            if lv < best_loss - 1e-7:
-                                best_loss, best_k1, best_k2, best_k3 = lv, ck1, ck2, ck3
-                                improved = True
+                            k3_opts = (best_k3 - step_k3, best_k3, best_k3 + step_k3) if abs(best_k1) > 0.14 else (0.0,)
+                            for ck3 in k3_opts:
+                                if ck3 < -0.12 or ck3 > 0.12:
+                                    continue
+                                lv = _curves_straightness_loss(sub_cn, sub_w, ck1, ck2, ck3, robust_trim=False)
+                                if lv < best_loss - 1e-7:
+                                    best_loss, best_k1, best_k2, best_k3 = lv, ck1, ck2, ck3
+                                    improved = True
+
+            # Step 4: 真直线一票否决阀（No-Harm Guard）：绝不允许把原生笔直建筑边反手拉弯！
+            bends_after = _curve_rel_bends_at(curves_norm, best_k1, best_k2, best_k3)
+            if bends_after is not None:
+                inlier_mask = straightenable & (bends_after <= tol_vec)
+                if abs(best_k1) >= 0.03:
+                    exp_sign = 1.0 if best_k1 < 0 else -1.0
+                    for ci in range(n_curves):
+                        if inlier_mask[ci] and (not is_straight_anchor[ci]) and abs(bows_all[ci]) > 0.0028:
+                            if np.sign(bows_all[ci]) != exp_sign:
+                                inlier_mask[ci] = False
+                if np.any(is_straight_anchor):
+                    s_before = float(np.average(bends_zero[is_straight_anchor], weights=weights[is_straight_anchor]))
+                    s_after = float(np.average(bends_after[is_straight_anchor], weights=weights[is_straight_anchor]))
+                    straight_w = float(np.sum(weights[is_straight_anchor]))
+                    curved_inlier = inlier_mask & (~is_straight_anchor)
+                    curved_inlier_w = float(np.sum(weights[curved_inlier])) if np.any(curved_inlier) else 0.0
+                    if (
+                        s_after > 0.0050
+                        or (s_after > s_before * 2.1 and s_after > 0.0038)
+                        or (int(np.sum(is_straight_anchor)) >= 2 and straight_w >= curved_inlier_w * 1.15)
+                    ):
+                        straight_veto = True
 
     improvement = max(0.0, (loss_zero - best_loss) / max(loss_zero, 1e-6))
 
-    bows = np.array([_signed_radial_bowing(c, sw * best_cx, sh * best_cy) for c in curves], dtype=np.float64)
-    sig_bows = bows[np.abs(bows) > 0.003]
-    if len(sig_bows) > 0:
-        expected_sign = 1.0 if best_k1 < 0 else -1.0
-        dir_consistency = float(np.mean(np.sign(sig_bows) == expected_sign))
-    else:
-        dir_consistency = 0.5
+    # 统计共识有效内点的象限覆盖与方向一致性
+    inlier_indices = np.where(inlier_mask)[0]
+    curved_inliers = np.where(inlier_mask & (~is_straight_anchor))[0]
+    eval_indices = curved_inliers if len(curved_inliers) > 0 else inlier_indices
 
-    line_factor = min(1.0, len(curves) / 14.0)
+    bows = np.array([_signed_radial_bowing(c, sw * best_cx, sh * best_cy) for c in curves], dtype=np.float64)
+    if len(eval_indices) > 0:
+        eval_bows = bows[eval_indices]
+        sig_bows = eval_bows[np.abs(eval_bows) > 0.0025]
+        if len(sig_bows) > 0:
+            expected_sign = 1.0 if best_k1 < 0 else -1.0
+            dir_consistency = float(np.mean(np.sign(sig_bows) == expected_sign))
+        else:
+            dir_consistency = 0.0
+        # 计算象限分布 (0..3)
+        quads = set()
+        ocx, ocy = sw * best_cx, sh * best_cy
+        for ci in eval_indices:
+            mid_pt = curves[ci][len(curves[ci]) // 2]
+            q_id = (1 if mid_pt[0] >= ocx else 0) + (2 if mid_pt[1] >= ocy else 0)
+            quads.add(q_id)
+        quad_coverage = len(quads)
+    else:
+        dir_consistency = 0.0
+        quad_coverage = 0
+
+    eff_inlier_cnt = len(eval_indices)
+    line_factor = min(1.0, max(len(inlier_indices), 1) / 10.0)
     imp_factor = min(1.0, improvement / 0.36)
-    conf = 0.25 * line_factor + 0.50 * imp_factor + 0.25 * dir_consistency
+    conf = 0.25 * line_factor + 0.45 * imp_factor + 0.30 * dir_consistency
     if exif_k1 is not None and (exif_k1 * best_k1 > 0):
-        conf = min(0.98, conf + 0.12)
+        conf = min(0.98, conf + 0.10)
     if geo.available and abs(geo.k1_est) > 0.03 and (geo.k1_est * best_k1 > 0):
         conf = min(0.98, max(conf, geo.confidence * 0.92))
 
-    # 严格「直线守门员」：只有真实结构边缘直线度显著提升且弯曲方向一致，才施加 k1/k2/k3！
-    # 坚决防止对“手机原生 ISP 已拉直”的图片捏造假 k1 把直线反而拉弯！
-    k1_thresh = 0.032
-    imp_thresh = 0.075
+    # 严格「RANSAC 共识 + 跨象限 + 真直线否决」五重放行门限，且对现代智能手机直出进一步收紧防误弯
+    modern_phone = _is_modern_precorrected_device(exif) and not cropped_mode
+    k1_thresh = 0.070 if modern_phone else 0.042
+    imp_thresh = 0.32 if modern_phone else 0.20
+    dir_thresh = 0.80 if modern_phone else 0.75
+    min_lines_req = 5 if modern_phone else 3
+    min_quad_req = 1 if cropped_mode else 2
+
     has_real_curve_distortion = (
-        abs(best_k1) >= k1_thresh
+        not straight_veto
+        and abs(best_k1) >= k1_thresh
+        and eff_inlier_cnt >= min_lines_req
+        and quad_coverage >= min_quad_req
         and improvement >= imp_thresh
-        and dir_consistency >= 0.54
+        and dir_consistency >= dir_thresh
     )
 
     diag.recommended_cx = round(best_cx, 3)
     diag.recommended_cy = round(best_cy, 3)
+    diag.straight_anchor_count = int(np.sum(is_straight_anchor))
+    diag.inlier_count = int(np.sum(inlier_mask))
+    diag.quadrant_coverage = int(quad_coverage)
 
     if not has_real_curve_distortion:
         diag.recommended_k1 = 0.0
         diag.recommended_k2 = 0.0
         diag.recommended_k3 = 0.0
         diag.straightness_improvement = round(improvement, 3)
+        veto_note = f"（真直线保护阀已拦截 {diag.straight_anchor_count} 条原生直边防拉弯）" if straight_veto else ""
 
         if abs(rec_pitch) >= 1.0 or abs(rec_roll) >= 0.5 or rec_vol > 0.0:
             diag.distortion_type = "📱 原图直线已较笔直（仅需纯直线 3D 移轴扶正）"
-            diag.confidence = round(max(0.72, geo.confidence if geo.available else 0.75), 2)
+            diag.confidence = round(max(0.75, geo.confidence if geo.available else 0.78), 2)
             diag.needs_correction = True
             face_note = "，并已开启不弯背景的「纯局部护脸」" if rec_vol_mode == "portrait_mesh" else ""
             diag.reason = (
-                f"已核验 {len(curves)} 条结构边缘，原图直线本身已由相机/手机拉直（已锁定 k1=0 防反弯）；"
+                f"已核验 {len(curves)} 条结构边缘，原图直线本身已笔直{veto_note}（已锁定 k1=0 防反弯）；"
                 f"仅需执行无弯线 3D 移轴扶正（Pitch {rec_pitch:+.1f}° / Roll {rec_roll:+.1f}°{face_note}），"
                 f"扶正后横竖斜线 100% 保持笔直。"
             )
         else:
             diag.distortion_type = "画面直线笔直端正，无明显畸变"
-            diag.confidence = round(max(0.75, geo.confidence if geo.available else (1.0 - improvement) * line_factor), 2)
+            diag.confidence = round(max(0.78, geo.confidence if geo.available else 0.80), 2)
             diag.needs_correction = False
             diag.reason = (
-                f"已核验 {len(curves)} 条结构边缘"
+                f"已核验 {len(curves)} 条结构边缘{veto_note}"
                 + (f"及 {geo.summary}" if geo.available else "")
-                + "，原图线条笔直端正（已锁定 k1=0 防把直线拉弯）；若某局部仍需拉直，可用「✏️ 画线标定」点 3 下。"
+                + "，原图线条笔直端正（已锁定 k1=0 防把直线拉弯）；若某条边仍需手动拉直，可用「✏️ 画线标定」点 3 下。"
             )
     else:
         diag.recommended_k1 = round(best_k1, 3)
         diag.recommended_k2 = round(best_k2, 3)
         diag.recommended_k3 = round(best_k3, 3)
         diag.straightness_improvement = round(improvement, 3)
-        diag.confidence = round(max(0.55, min(0.98, conf)), 2)
+        diag.confidence = round(max(0.60, min(0.98, conf)), 2)
         diag.needs_correction = True
         if best_k1 <= -0.35:
             diag.distortion_type = "重度桶形 / 鱼眼弯线畸变"
@@ -1111,11 +1622,19 @@ def auto_estimate_distortion(
         crop_note = f"；已推算偏心光心 ({best_cx:.2f}, {best_cy:.2f})" if cropped_mode else ""
         geo_note = f"；{geo.summary}" if geo.available else ""
         diag.reason = (
-            f"直线守门员确认存在真实弯线（{len(curves)} 条结构边缘一致弯曲），"
-            f"去弯后直线度实测提升 {improvement * 100:.1f}%{crop_note}{geo_note}。"
+            f"RANSAC 跨 {quad_coverage} 象限共识确认真实弯线（{eff_inlier_cnt}/{len(curves)} 条为一致结构边缘，已剔除 {len(curves) - diag.inlier_count} 条干扰），"
+            f"去弯后直线度提升 {improvement * 100:.1f}%{crop_note}{geo_note}。"
         )
 
-    diag.detected_curves = [(c / scale).astype(np.float32) for c in curves[:18]]
+    # 共识内点排在前面（绿色实线），外点紧随其后（灰色虚线），方便用户在画面上直观点击剔除/启用
+    ordered_idx = list(np.where(inlier_mask)[0]) + list(np.where(~inlier_mask)[0])
+    top_idx = ordered_idx[:24]
+    diag.detected_curves = [(curves[i] / scale).astype(np.float32) for i in top_idx]
+    if not has_real_curve_distortion:
+        # 锁定 k1=0 时，所有原生直边标 True 展示绿色安心线
+        diag.curve_inlier_mask = [bool(is_straight_anchor[i] or inlier_mask[i]) for i in top_idx]
+    else:
+        diag.curve_inlier_mask = [bool(inlier_mask[i]) for i in top_idx]
     return diag
 
 
@@ -1202,11 +1721,20 @@ def _forward_volume_projection(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """正向广角体积抗拉伸投影 (xr, yr) -> (xp, yp)。
 
-    - rectilinear / portrait_mesh: 背景严格保持直线投影（横竖斜线 100% 不弯曲！）
-      其中 portrait_mesh 仅在后续步骤对靠边人脸施加局部共形护脸。
-    - dxo_adaptive: 全局 Panini + 四角收敛体积压缩（保竖线笔直但会微弯水平横线，需用户显式选用）。
+    - rectilinear / portrait_mesh: 背景严格保持直线投影（横竖斜线 100% 不弯曲）。
+    - stereographic: 球极保角投影，局部圆 100% 保持正圆，解决广角合影边缘人被拉肥拉歪。
+    - dxo_adaptive: 全局 Panini + 四角收敛体积压缩（保竖线笔直但会微弯水平横线）。
     """
-    if mode != "dxo_adaptive" or d <= 1e-4:
+    if d <= 1e-4 or mode in ("rectilinear", "portrait_mesh"):
+        return xr, yr
+
+    if mode == "stereographic":
+        alpha = max(0.0, min(1.0, float(d)))
+        r2 = xr * xr + yr * yr
+        s = 2.0 / (1.0 + np.sqrt(np.maximum(1.0 + alpha * r2, 1e-8)))
+        return xr * s, yr * s
+
+    if mode != "dxo_adaptive":
         return xr, yr
 
     d_clamped = max(0.0, min(0.92, float(d)))
@@ -1230,8 +1758,17 @@ def _inverse_volume_projection(
     d: float,
     mode: str,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """高精度可逆广角体积反投影 (xp, yp) -> (xr, yr)，与正向误差 < 1e-6。"""
-    if mode != "dxo_adaptive" or d <= 1e-4:
+    """高精度可逆广角体积反投影 (xp, yp) -> (xr, yr)，与正向严格互逆。"""
+    if d <= 1e-4 or mode in ("rectilinear", "portrait_mesh"):
+        return xp, yp
+
+    if mode == "stereographic":
+        alpha = max(0.0, min(1.0, float(d)))
+        rp2 = xp * xp + yp * yp
+        denom = np.maximum(0.08, 1.0 - 0.25 * alpha * rp2)
+        return xp / denom, yp / denom
+
+    if mode != "dxo_adaptive":
         return xp, yp
 
     d_clamped = max(0.0, min(0.92, float(d)))
@@ -1247,7 +1784,7 @@ def _inverse_volume_projection(
     xr = sin_t / cos_t
     S = (d_clamped + 1.0) / (d_clamped + cos_t)
 
-    # 2. 3 步固定点迭代精确求逆纵向四角柔和压缩
+    # 2. 4 步固定点迭代精确求逆纵向四角柔和压缩
     y_base = yp / np.maximum(S * cos_t, 1e-5)
     alpha_v = 0.28 * d_clamped
     yr = y_base.copy()
@@ -1261,46 +1798,50 @@ def _inverse_volume_projection(
 def _apply_portrait_conformal_mesh(
     xr: np.ndarray,
     yr: np.ndarray,
-    rw: int,
-    rh: int,
     volume_fix: float,
-    subject_boxes: Sequence[Tuple[float, float, float, float]],
+    projected_centers_radii: Sequence[Tuple[float, float, float, float]],
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """内容感知人像/主体弹性共形护脸场：在靠近画面边缘的人脸/主体区域局部回弹至等比球极投影。"""
-    if not subject_boxes or volume_fix <= 1e-3:
+    """局部人像/主体抗各向异性拉伸逆映射（背景直线完全不动，仅把边缘被广角径向拉肥的人像压缩回正圆比例）。
+
+    数学方向：
+    广角针孔边缘径向相对拉长为 sec(theta) = sqrt(1 + r_c^2) > 1，
+    因此在逆映射（输出坐标 -> 源图坐标）中，必须使沿径向方向步进更密集 (lambda > 1)，
+    即 sr_delta = lambda * out_delta，才能在输出画幅上将拉肥拉斜的人像真实收窄回正。
+    """
+    if not projected_centers_radii or volume_fix <= 1e-3:
         return xr, yr
 
-    # 计算完整球极保角（Stereographic）逆投影作为局部护脸参考：
-    # Stereographic 是数学上唯一严格的保角共形广角投影（局部圆永远不变椭圆，人脸绝不拉肥！）
-    r_p2 = xr * xr + yr * yr
-    # 将当前针孔坐标温和拉回等立体角球极比例（系数由 volume_fix 控制）
-    stereo_factor = 1.0 / np.sqrt(1.0 + 0.42 * r_p2)
-    xr_s = xr * (1.0 - 0.55 * volume_fix * (1.0 - stereo_factor))
-    yr_s = yr * (1.0 - 0.30 * volume_fix * (1.0 - stereo_factor))
+    vf = max(0.0, min(1.0, float(volume_fix)))
+    shift_x = np.zeros_like(xr, dtype=np.float64)
+    shift_y = np.zeros_like(yr, dtype=np.float64)
 
-    # 为靠近画幅边缘的主体框构建平滑高斯权重场（画面正中心本来就无拉伸，权重自动为 0）
-    u_norm = np.linspace(0.0, 1.0, rw, dtype=np.float64)[None, :]
-    v_norm = np.linspace(0.0, 1.0, rh, dtype=np.float64)[:, None]
-    weight = np.zeros((rh, rw), dtype=np.float64)
-
-    for (x0, y0, x1, y1) in subject_boxes:
-        bx = 0.5 * (x0 + x1)
-        by = 0.5 * (y0 + y1)
-        edge_dist = math.hypot(bx - 0.5, by - 0.5)
-        if edge_dist < 0.12:
+    for (cx_c, cy_c, rx_c, ry_c) in projected_centers_radii:
+        r_c = math.hypot(cx_c, cy_c)
+        if r_c < 0.14:
             continue
-        sx = max(0.06, (x1 - x0) * 0.56)
-        sy = max(0.06, (y1 - y0) * 0.56)
-        strength = min(1.0, (edge_dist - 0.12) / 0.25)
-        g = strength * np.exp(-0.5 * (((u_norm - bx) / sx) ** 2 + ((v_norm - by) / sy) ** 2))
-        weight = np.maximum(weight, g)
+        ux = cx_c / r_c
+        uy = cy_c / r_c
+        radial_stretch = math.sqrt(1.0 + r_c * r_c)
+        lam = 1.0 + vf * min(0.55, radial_stretch - 1.0)
+        if lam <= 1.002:
+            continue
 
-    if float(np.max(weight)) < 1e-3:
-        return xr, yr
+        # 覆盖头+颈+肩部，过渡光滑绝不制造局部褶皱或撕裂
+        sigma_x = max(0.14, rx_c * 1.65)
+        sigma_y = max(0.18, ry_c * 2.10)
+        cy_body = cy_c + 0.30 * ry_c
 
-    xr_out = xr * (1.0 - weight) + xr_s * weight
-    yr_out = yr * (1.0 - weight) + yr_s * weight
-    return xr_out, yr_out
+        dx = xr - cx_c
+        dy_c = yr - cy_c
+        dy_body = yr - cy_body
+        w = np.exp(-0.5 * ((dx / sigma_x) ** 2 + (dy_body / sigma_y) ** 2))
+        delta_u = dx * ux + dy_c * uy
+        # lambda > 1：向径向外侧扩展采样，输出图中人脸径向宽度真实收缩 1/lambda 倍！
+        factor = w * (lam - 1.0) * delta_u
+        shift_x += factor * ux
+        shift_y += factor * uy
+
+    return xr + shift_x, yr + shift_y
 
 
 def _project_source_pixel_to_canonical(
@@ -1410,9 +1951,24 @@ def build_undistort_maps(
     # Step A：逆 DxO 广角体积修复
     xr, yr = _inverse_volume_projection(xp, yp, params.volume_fix, params.volume_mode)
 
-    # Step A2：若开启人像/主体弹性护脸模式，叠加平滑局部保角共形场
-    if params.volume_mode == "portrait_mesh" and params.subject_boxes:
-        xr, yr = _apply_portrait_conformal_mesh(xr, yr, rw, rh, params.volume_fix, params.subject_boxes)
+    # Step A2：若开启人像局部护脸模式，先把源图人脸框精确投影到当前 (xr, yr) 规范平面后再施加方向正确的逆缩放
+    if params.volume_mode == "portrait_mesh" and params.subject_boxes and params.volume_fix > 1e-3:
+        proj_boxes: List[Tuple[float, float, float, float]] = []
+        for (bx0, by0, bx1, by1) in params.subject_boxes:
+            sample_px = np.array(
+                [
+                    [0.5 * (bx0 + bx1) * w, 0.5 * (by0 + by1) * h],
+                    [bx0 * w, by0 * h],
+                    [bx1 * w, by1 * h],
+                ],
+                dtype=np.float64,
+            )
+            p_c = _project_source_pixel_to_canonical(sample_px, w, h, K, dist, R, params)
+            cx_c, cy_c = float(p_c[0, 0]), float(p_c[0, 1])
+            rx_c = max(0.04, 0.5 * abs(float(p_c[2, 0] - p_c[1, 0])))
+            ry_c = max(0.04, 0.5 * abs(float(p_c[2, 1] - p_c[1, 1])))
+            proj_boxes.append((cx_c, cy_c, rx_c, ry_c))
+        xr, yr = _apply_portrait_conformal_mesh(xr, yr, params.volume_fix, proj_boxes)
 
     # Step B：逆 3D 移轴旋转 R^T -> 理想无畸变归一化坐标 (xu, yu)
     vx = R_inv[0, 0] * xr + R_inv[0, 1] * yr + R_inv[0, 2]
@@ -1484,7 +2040,13 @@ def build_combined_undistort_perspective_maps(
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int]]:
     """将「全阶去畸变 + 四点透视拉平」融合成单张 (map_x, map_y) 查找表。"""
     h, w = src_shape[:2]
-    umap_x, umap_y, (_, _, rw, rh), _, _ = build_undistort_maps((h, w), undistort_params)
+    is_id = undistort_params.is_identity()
+    if is_id:
+        rw = w - (w % 2) if undistort_params.ensure_even_size else w
+        rh = h - (h % 2) if undistort_params.ensure_even_size else h
+        umap_x, umap_y = None, None
+    else:
+        umap_x, umap_y, (_, _, rw, rh), _, _ = build_undistort_maps((h, w), undistort_params)
 
     target_shape = (rh, rw) if points_in_undistorted_space else (h, w)
     ordered = resolve_points_for_shape(perspective_params, target_shape)
@@ -1510,7 +2072,7 @@ def build_combined_undistort_perspective_maps(
     px = ((H_inv[0, 0] * gx + H_inv[0, 1] * gy + H_inv[0, 2]) / denom).astype(np.float32)
     py = ((H_inv[1, 0] * gx + H_inv[1, 1] * gy + H_inv[1, 2]) / denom).astype(np.float32)
 
-    if undistort_params.is_identity():
+    if is_id or umap_x is None or umap_y is None:
         return np.ascontiguousarray(px), np.ascontiguousarray(py), (out_w, out_h)
 
     combined_x = cv2.remap(umap_x, px, py, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
